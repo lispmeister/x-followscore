@@ -738,8 +738,8 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
             elif "dm" in low:
                 out.setdefault("dms", []).append(ingest_dms(store, p))
             elif "never_touch" in low:
-                out.setdefault("never_touch", []).append(
-                    ingest_handle_list(store, p, "never_touch")
+                out.setdefault("never_touch_ignored", []).append(
+                    {"path": p.name, "note": "deprecated: never_touch lists are ignored"}
                 )
             elif "known_identity" in low:
                 out.setdefault("known_identity", []).append(
@@ -749,8 +749,8 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
             if "decision" in low or "suggested_log" in low:
                 out.setdefault("decisions", []).append(ingest_decisions(store, p))
             elif "never_touch" in low:
-                out.setdefault("never_touch", []).append(
-                    ingest_handle_list(store, p, "never_touch")
+                out.setdefault("never_touch_ignored", []).append(
+                    {"path": p.name, "note": "deprecated: never_touch lists are ignored"}
                 )
             elif "known_identity" in low:
                 out.setdefault("known_identity", []).append(
@@ -758,8 +758,8 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
                 )
         elif ext == ".txt":
             if "never_touch" in low:
-                out.setdefault("never_touch", []).append(
-                    ingest_handle_list(store, p, "never_touch")
+                out.setdefault("never_touch_ignored", []).append(
+                    {"path": p.name, "note": "deprecated: never_touch lists are ignored"}
                 )
             elif "known_identity" in low:
                 out.setdefault("known_identity", []).append(

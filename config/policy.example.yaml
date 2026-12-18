@@ -38,6 +38,7 @@ model:
 buckets:
   likely_keep_prob: 0.60
   likely_cut_prob: 0.40
+  protect_confidence: 0.80  # judge Protect verdicts at/above this confidence -> Protect
   ask_batch_size: 20        # most uncertain accounts surfaced per review
 
 prominence:

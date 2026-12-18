@@ -48,7 +48,12 @@ DEFAULT_POLICY: dict[str, Any] = {
         "repost_heavy_ratio": 0.7,
     },
     "model": {"l2": 1.0, "folds": 5, "seed": 7, "min_labels_per_class": 10},
-    "buckets": {"likely_keep_prob": 0.60, "likely_cut_prob": 0.40, "ask_batch_size": 20},
+    "buckets": {
+        "likely_keep_prob": 0.60,
+        "likely_cut_prob": 0.40,
+        "protect_confidence": 0.80,
+        "ask_batch_size": 20,
+    },
     "prominence": {"prominent_followers": 50000},
     "target_following": None,
 }

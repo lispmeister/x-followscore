@@ -55,7 +55,7 @@ followscore needs-posts --limit 30 --json
 followscore judge-export --bucket Ask --limit 30 --format prompt
 followscore judge-import judge_output.json --json
 followscore next-batch --limit 20 --json
-followscore decide --keep @example_builder --cut @example_noise --never-touch @example_friend
+followscore decide --keep @example_builder --cut @example_noise --known @example_friend
 ```
 
 ## Scoring Policy & Default Weights
@@ -68,7 +68,7 @@ All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/polic
 - **Account bios are a weak fallback/prior** (`bio_weight: 0.25`): bios are often cryptic, ironic, or outdated, so bio-only matches carry one-quarter the weight of post evidence.
 - **Direct engagement is a strong personal signal**: any post from an account that you **liked, reposted, replied to, quoted, or exchanged DMs with** (`strong_kinds: [like, repost, reply, quote, dm]`) places the account in strong affinity (**A2**).
 - **On-demand post lookup**: when an account lands in **Ask** or **Likely cut** with fewer than 3 cached posts, run `followscore needs-posts` so your agent can fetch recent posts via its X connector and re-ingest them before deciding.
-- **Zero label leakage**: past `keep` / `cut` decisions are strictly training labels and policy overrides—they never mutate model input features such as `affinity_a2`.
+- **Zero label leakage**: past `keep` / `cut` decisions are strictly training labels and few-shot calibration examples for the judge—they never mutate model input features such as `affinity_a2`, and they never force a bucket.
 
 ### 2. Four Axes & Affinity Tiers
 
@@ -83,10 +83,13 @@ All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/polic
 
 | Bucket | Rule |
 |---|---|
-| **Protect** | Hard protections: `never_touch`, logged `keep`, `known_identity`, or strong affinity (**A2**). Never suggested for unfollow. |
+| **Protect** | Signal-driven only: strong affinity (**A2**), an explicitly flagged `known_identity` (offline contact), or a judge `Protect` verdict with `confidence >= 0.80` (`protect_confidence: 0.80`). There are **no** explicit `never_touch` / `kept` hard overrides. Never suggested for unfollow. |
+
 | **Likely keep** | On-pillar builder/founder/analyst (prominent `prominent_followers: 50000`, `A1`, post topic hit, or high model prob), post-verified on-pillar in cold-start, model `P(keep) >= 0.60` (`likely_keep_prob: 0.60`), or judge `Likely keep`. |
 | **Likely cut** | **A0** affinity with low probability (`P(keep) <= 0.40`, `likely_cut_prob: 0.40`, or cold-start): off-topic, noise archetype off-pillar, dormant off-pillar, or off-pillar low-prob. |
 | **Ask** | Everything uncertain; surfaced in batches of `ask_batch_size: 20` sorted closest to `P(keep) = 0.50`. |
+
+There are no explicit protection overrides. Legacy `never_touch` lists and rows are ignored (`decide --never-touch` is deprecated and reports them as ignored). Past `keep` / `cut` decisions feed model training and the judge's few-shot calibration only; an account you once kept is protected again only if its signals (engagement, known identity, or the judge) say so.
 
 ### 4. Recency & Learned Model Defaults
 

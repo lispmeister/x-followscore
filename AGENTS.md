@@ -25,7 +25,7 @@ The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) an
 - **Bios are a weak prior (`bio_weight: 0.25`):** Account bios are treated as a down-weighted fallback only.
 - **Strong personal signal (`strong_kinds: [like, repost, reply, quote, dm]`):** Any post from an account that the user liked, reposted, replied to, quoted, or exchanged DMs with maps to strong affinity (**A2**).
 - **On-demand post lookup:** Use `followscore needs-posts` to identify uncertain (`Ask` / `Likely cut`) accounts with fewer than 3 cached posts so the host agent can pull recent post history before categorizing.
-- **Label-leak guard:** Past `keep` / `cut` decisions must NEVER mutate model input features (such as `affinity_a2`). Decisions belong strictly to training labels and policy overrides (`policy.py`).
+- **Label-leak guard:** Past `keep` / `cut` decisions must NEVER mutate model input features (such as `affinity_a2`). Decisions belong strictly to training labels and judge few-shot calibration examples; they are never bucket overrides.
 
 ### Affinity Tiers
 
@@ -35,7 +35,8 @@ The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) an
 
 ### Bucket Rules & Thresholds
 
-- **Protect:** `never_touch`, logged `keep`, `known_identity`, or `A2` affinity. Never suggested for unfollow and never backfilled.
+- **Protect:** signal-driven only: `A2` affinity, an explicitly flagged `known_identity` (offline contact), or a judge `Protect` verdict with confidence >= `protect_confidence: 0.80`. Never suggested for unfollow and never backfilled.
+- **No explicit overrides:** there are no `never_touch` or logged-`keep` hard overrides. Legacy `never_touch` rows/lists are ignored and `decide --never-touch` is deprecated. Logged `keep` / `cut` decisions are training labels and few-shot calibration examples only.
 - **Likely keep:** On-pillar builder/founder/analyst (with `prominent_followers: 50000`, `A1`, post topic hit, or `P(keep) >= 0.60`), post-verified on-pillar in cold-start, model `likely_keep_prob: 0.60`, or judge `Likely keep`.
 - **Likely cut:** `A0` affinity with `likely_cut_prob: 0.40` (or cold-start): off-topic, off-pillar noise archetype, dormant off-pillar, or off-pillar low probability.
 - **Ask:** Uncertain accounts, reviewed in batches of `ask_batch_size: 20` ordered by uncertainty (`|P(keep) - 0.5|`).

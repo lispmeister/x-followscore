@@ -12,7 +12,8 @@ Use this playbook in **Grok Bot**, **Claude**, or **ChatGPT** to help a user tri
 1. **Suggestions only until approved:** `followscore` never unfollows anyone. Always present a batch and wait for explicit user approval before executing any unfollow.
 2. **Posts beat bios:** Treat account bios as a weak prior. Judge accounts primarily from what they actually post and whether the user liked, reposted, replied to, quoted, or DM'd them.
 3. **Pull recent posts when in doubt:** Whenever an uncertain account has few or no cached posts, fetch its recent posts via your X connector and ingest them before asking the user.
-4. **Keep private data outside the repo:** Set `FOLLOWSCORE_DATA_DIR` to a private directory; never write user data into the `x-followscore` repo.
+4. **No explicit protection overrides:** there are no `never_touch` or logged-`keep` hard overrides. **Protect** comes only from strong engagement (**A2**: liked, reposted, replied to, quoted, DM'd, or many deduplicated Readwise saves), an explicitly flagged `known_identity` (someone the user knows offline), or a high-confidence judge `Protect` verdict. Logged keeps and cuts are training labels and few-shot calibration examples only.
+5. **Keep private data outside the repo:** Set `FOLLOWSCORE_DATA_DIR` to a private directory; never write user data into the `x-followscore` repo.
 
 ## Step 1: Onboard & Configure
 
@@ -84,7 +85,7 @@ followscore next-batch --limit 20 --json
 
 Present the batch to the user with handle, bucket, reason, and a short post snippet. Once the user replies with their choices, log them atomically:
 ```bash
-followscore decide --keep @alice --cut @bob,@carol --never-touch @dave --known @erin --json
+followscore decide --keep @alice --cut @bob,@carol --known @erin --json
 ```
 
-After logging ~10 keeps and ~10 cuts, run `followscore train --json` to activate the personalized model. Execute approved unfollows only with explicit user confirmation and human-paced rate limits.
+Keeps and cuts you log here train the model and calibrate the judge; they do not lock an account into Protect. After logging ~10 keeps and ~10 cuts, run `followscore train --json` to activate the personalized model. Execute approved unfollows only with explicit user confirmation and human-paced rate limits.

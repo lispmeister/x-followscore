@@ -89,8 +89,9 @@ def test_label_leak_guard_kept_decision_never_mutates_model_features(
     assert vec_after == vec_before
     idx_a2 = model_feature_names(CFG).index("affinity_a2")
     assert vec_after[idx_a2] == 0.0
-    # Policy layer still hard-protects logged keeps independently of model features.
-    assert classify(after, CFG).bucket == PROTECT
+    # A logged keep is a training label / few-shot example only: without signals
+    # (A2, known_identity, high-confidence judge Protect) it does NOT force Protect.
+    assert classify(after, CFG).bucket != PROTECT
 
 
 def test_post_first_scoring_beats_weak_bio(store: Store) -> None:
@@ -156,9 +157,10 @@ def test_policy_buckets(store: Store, raw_dir: Path, tmp_path: Path) -> None:
     ingest_handle_list(store, ki, "known_identity")
     feats = build_features(store, CFG)
     verdicts = {uid: classify(f, CFG) for uid, f in feats.items()}
-    assert verdicts["101"].bucket == PROTECT  # logged keep
+    assert verdicts["101"].bucket == PROTECT  # reposted -> A2 (logged keep is not an override)
     assert verdicts["105"].bucket == PROTECT  # quoted/liked -> A2
-    assert verdicts["108"].bucket == PROTECT  # never-touch
+    # legacy never-touch list is ignored: heidi_brand is scored on signals only
+    assert verdicts["108"].bucket != PROTECT
     assert verdicts["106"].bucket == PROTECT  # known identity, cryptic bio
     assert verdicts["112"].bucket == PROTECT  # liked -> strong signal A2
     assert verdicts["109"].bucket == LIKELY_CUT  # dormant, off-pillar, no affinity
@@ -230,3 +232,62 @@ def test_backfill_only_above_target_and_never_protected(store: Store, raw_dir: P
     plan = plan_cuts(verdicts, store, cfg)
     assert plan["backfill_cuts"] == ["b", "a"]
     assert "p" not in plan["backfill_cuts"]
+
+
+def test_kept_decision_trains_model_and_few_shots_without_forcing_protect(
+    store: Store, raw_dir: Path
+) -> None:
+    from followscore.features import training_rows
+    from followscore.judge import select_few_shots
+
+    ingest_following(store, raw_dir / "following_current.jsonl", taken_at="2026-12-10T00:00:00Z")
+    store.add_decision(
+        "keep", user_id="106", username="frank_cryptic", decided_at="2026-12-11T00:00:00Z"
+    )
+    store.add_decision(
+        "cut", user_id="109", username="ivan_dormant", decided_at="2026-12-11T00:00:00Z"
+    )
+    store.commit()
+
+    rows, labels, _weights, _info = training_rows(store, CFG)
+    assert len(rows) == 2 and sorted(labels) == [0, 1]
+    feats = build_features(store, CFG)
+    shots = select_few_shots(feats)
+    assert any(s.get("user_decision") == "keep" for s in shots)
+    # ...but the kept decision alone never puts the account in Protect.
+    assert feats["106"].decision == "keep"
+    assert classify(feats["106"], CFG).bucket != PROTECT
+
+
+def test_legacy_never_touch_decision_is_ignored(store: Store, raw_dir: Path) -> None:
+    ingest_following(store, raw_dir / "following_current.jsonl", taken_at="2026-12-10T00:00:00Z")
+    store.add_decision(
+        "never_touch", user_id="108", username="heidi_brand", decided_at="2026-12-11T00:00:00Z"
+    )
+    store.commit()
+    f = build_features(store, CFG)["108"]
+    assert classify(f, CFG).bucket != PROTECT
+
+
+def test_protect_is_signal_driven_a2_known_identity_or_confident_judge() -> None:
+    base = dict(
+        user_id="1", username="example_account", name="Example", description="", followers=100
+    )
+    # A2 behavioral affinity protects.
+    assert (
+        classify(AccountFeatures(**base, affinity="A2", engagement_kinds=["like"]), CFG).bucket
+        == PROTECT
+    )
+    # Explicit known_identity protects.
+    assert classify(AccountFeatures(**base, known_identity=True), CFG).bucket == PROTECT
+    # Judge Protect only protects at high confidence.
+    f = AccountFeatures(**base, affinity="A0")
+    hi = {"suggested_bucket": PROTECT, "confidence": 0.9, "reason": "close collaborator"}
+    lo = {"suggested_bucket": PROTECT, "confidence": 0.5, "reason": "maybe"}
+    none = {"suggested_bucket": PROTECT, "reason": "no confidence given"}
+    assert classify(f, CFG, judge=hi).bucket == PROTECT
+    assert classify(f, CFG, judge=lo).bucket != PROTECT
+    assert classify(f, CFG, judge=none).bucket != PROTECT
+    # Explicit overrides no longer exist.
+    kept = AccountFeatures(**base, affinity="A0", decision="keep", never_touch=True)
+    assert classify(kept, CFG, keep_prob=0.1).bucket != PROTECT

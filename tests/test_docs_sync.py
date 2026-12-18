@@ -43,6 +43,7 @@ def test_readme_and_agents_md_document_default_policy_values() -> None:
         f"min_labels_per_class: {mod['min_labels_per_class']}",
         f"likely_keep_prob: {bkt['likely_keep_prob']:.2f}",
         f"likely_cut_prob: {bkt['likely_cut_prob']:.2f}",
+        f"protect_confidence: {bkt['protect_confidence']:.2f}",
         f"ask_batch_size: {bkt['ask_batch_size']}",
         f"prominent_followers: {prom['prominent_followers']}",
     ]

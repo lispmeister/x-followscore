@@ -305,8 +305,9 @@ def test_cold_start_doctor_needs_posts_judge_decide_and_next_batch(
         == 0
     )
     dc = json.loads(capsys.readouterr().out)
-    assert dc["total"] == 5
+    assert dc["total"] == 4
     assert dc["recorded"]["keep"] == 2
     assert dc["recorded"]["cut"] == 1
-    assert dc["recorded"]["never_touch"] == 1
+    assert "never_touch" not in dc["recorded"]
+    assert dc["ignored_never_touch"] == ["@heidi_brand"]
     assert dc["recorded"]["known_identity"] == 1

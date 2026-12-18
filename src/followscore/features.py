@@ -15,8 +15,8 @@ Axes
    and noise flags.
 
 Label-leak guard: past keep/cut decisions NEVER mutate model input features
-such as affinity_a2. Decisions are strictly training labels and policy-layer
-overrides.
+such as affinity_a2. Decisions are strictly training labels and judge few-shot
+examples; they are never policy-layer overrides.
 """
 
 from __future__ import annotations

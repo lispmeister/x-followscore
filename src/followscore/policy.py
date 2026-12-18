@@ -1,4 +1,10 @@
-"""Map four-axis signals, model probability, judge output and overrides to buckets.
+"""Map four-axis signals, model probability and judge output to buckets.
+
+There are no explicit hard overrides. Protect is driven only by signals:
+behavioral strong affinity (A2), an explicitly flagged known_identity, or a
+high-confidence Protect verdict from the judge. Logged keep / cut decisions are
+training labels and judge few-shot examples only, and legacy never_touch rows
+are ignored.
 
 Buckets: Protect, Likely keep, Ask, Likely cut.
 
@@ -56,6 +62,13 @@ def following_count(store: Store) -> tuple[int, str]:
     return int(snap["member_count"]), "snapshot"
 
 
+def _judge_confidence(judge: dict[str, Any] | None) -> float:
+    try:
+        return float((judge or {}).get("confidence", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def classify(
     f: AccountFeatures,
     cfg: Config,
@@ -69,11 +82,7 @@ def classify(
     on_pillar = f.pillar_total > 0
     off_topic = f.off_topic_total > 0 and not on_pillar
 
-    # 1. Hard protections: overrides and strong affinity.
-    if f.never_touch:
-        return Verdict(f.user_id, PROTECT, "never-touch list", keep_prob)
-    if f.decision == "keep":
-        return Verdict(f.user_id, PROTECT, "you chose to keep this account", keep_prob)
+    # 1. Signal-driven protections (no explicit never_touch / kept overrides).
     if f.known_identity:
         return Verdict(f.user_id, PROTECT, "confirmed known identity", keep_prob)
     if f.affinity == "A2":
@@ -87,8 +96,20 @@ def classify(
             f.user_id, PROTECT, "strong affinity: " + (", ".join(why) or "A2"), keep_prob
         )
 
-    # 2. Judge suggestion (optional), used as supporting evidence only.
+    # 2. Judge suggestion (optional). A high-confidence Protect verdict protects;
+    #    otherwise the judge is supporting evidence only.
     judge_bucket = (judge or {}).get("suggested_bucket")
+    if judge_bucket == PROTECT and _judge_confidence(judge) >= float(
+        cfg.policy_get("buckets", "protect_confidence")
+    ):
+        return Verdict(
+            f.user_id,
+            PROTECT,
+            "judge: high-confidence protect ("
+            + str((judge or {}).get("reason") or "protect")
+            + ")",
+            keep_prob,
+        )
 
     # 3. Likely keep: on-pillar builders, post-verified on-pillar, or high model prob.
     if (

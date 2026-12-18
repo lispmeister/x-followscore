@@ -10,7 +10,8 @@ Tables
 ``account_posts``   authored/observed posts per account (primary content signal)
 ``engagements``     timestamped events: like, bookmark, repost, quote, reply, mention, dm
 ``readwise_saves``  one row per (canonical source, author) save, deduplicated
-``decisions``       keep / cut / never_touch / known_identity history with waves
+``decisions``       keep / cut / known_identity history with waves (legacy
+                    never_touch rows may exist but are ignored by policy)
 ``judge_labels``    optional structured LLM-judge output
 ``scores``          per-run feature vectors, probabilities and buckets
 ``meta``            key/value metadata (schema version, live counts, runs)

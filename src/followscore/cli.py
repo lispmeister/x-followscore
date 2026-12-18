@@ -153,7 +153,10 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         for path in args.decisions or []:
             out.setdefault("decisions", []).append(ingest_decisions(store, path))
         for path in args.never_touch or []:
-            out.setdefault("never_touch", []).append(ingest_handle_list(store, path, "never_touch"))
+            # Deprecated: explicit never_touch overrides were removed; lists are ignored.
+            out.setdefault("never_touch_ignored", []).append(
+                {"path": str(path), "note": "deprecated: never_touch lists are ignored"}
+            )
         for path in args.known_identity or []:
             out.setdefault("known_identity", []).append(
                 ingest_handle_list(store, path, "known_identity")
@@ -529,8 +532,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
         items.append((h, "keep", note))
     for h in _split_csv_args(args.cut):
         items.append((h, "cut", note))
-    for h in _split_csv_args(args.never_touch):
-        items.append((h, "never_touch", note))
+    ignored_legacy: list[str] = list(_split_csv_args(args.never_touch))
     for h in _split_csv_args(args.known):
         items.append((h, "known_identity", note))
 
@@ -562,7 +564,13 @@ def cmd_decide(args: argparse.Namespace) -> int:
 
     counts: Counter[str] = Counter()
     with store:
-        for handle_or_id, decision, item_note in items:
+        kept_items = []
+        for item in items:
+            if str(item[1]).strip().lower() in {"never_touch", "never-touch", "protected"}:
+                ignored_legacy.append(item[0])
+                continue
+            kept_items.append(item)
+        for handle_or_id, decision, item_note in kept_items:
             uid, uname = _resolve_user_id(store, handle_or_id)
             if not uid and not uname:
                 continue
@@ -576,7 +584,14 @@ def cmd_decide(args: argparse.Namespace) -> int:
             )
             counts[decision] += 1
         store.commit()
-    print(json.dumps({"recorded": dict(counts), "total": sum(counts.values())}, indent=2))
+    result: dict[str, Any] = {"recorded": dict(counts), "total": sum(counts.values())}
+    if ignored_legacy:
+        result["ignored_never_touch"] = ignored_legacy
+        result["warning"] = (
+            "never_touch is deprecated and ignored: protection is signal-driven "
+            "(A2 engagement, known_identity, or a high-confidence judge Protect verdict)"
+        )
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -791,7 +806,11 @@ def build_parser() -> argparse.ArgumentParser:
     ing.add_argument("--reader-docs", action="append")
     ing.add_argument("--readwise-dm-saves", action="append")
     ing.add_argument("--decisions", action="append", help="decision log CSV")
-    ing.add_argument("--never-touch", action="append", help="list of handles never to suggest")
+    ing.add_argument(
+        "--never-touch",
+        action="append",
+        help="deprecated and ignored: explicit never_touch overrides were removed",
+    )
     ing.add_argument("--known-identity", action="append", help="list of known-identity handles")
     ing.add_argument("--live-following", type=int, help="freshly fetched live following count")
     ing.add_argument("--live-fetched-at")
@@ -839,11 +858,13 @@ def build_parser() -> argparse.ArgumentParser:
     ji.add_argument("--run-id")
     ji.add_argument("--json", action="store_true", help="structured JSON output")
 
-    dc = sub.add_parser("decide", help="record keep/cut/never-touch/known decisions directly")
+    dc = sub.add_parser("decide", help="record keep/cut training labels and known identities")
     dc.add_argument("--keep", action="append", help="comma-separated handles/ids to keep")
     dc.add_argument("--cut", action="append", help="comma-separated handles/ids to cut")
     dc.add_argument(
-        "--never-touch", action="append", help="comma-separated handles/ids to protect forever"
+        "--never-touch",
+        action="append",
+        help="deprecated and ignored (explicit overrides were removed)",
     )
     dc.add_argument(
         "--known", action="append", help="comma-separated handles/ids of known identities"
