@@ -2,11 +2,16 @@
 
 Private data and private configuration live *outside* the repository:
 
-* ``FOLLOWSCORE_DATA_DIR``   - snapshots, exports, decision logs, SQLite store
-* ``FOLLOWSCORE_CONFIG_DIR`` - your private ``interests.yaml`` / ``policy.yaml``
+* ``FOLLOWSCORE_DATA_DIR``   - snapshots, exports, decision logs, SQLite store,
+  and (by default) ``$FOLLOWSCORE_DATA_DIR/config/``
+* ``FOLLOWSCORE_CONFIG_DIR`` - optional override for private ``interests.yaml`` /
+  ``policy.yaml``
 
-When no private config is found, the generic ``config/*.example.yaml`` files
-shipped with the repository are used.
+Resolution order for private config:
+1. explicit ``--config-dir`` override
+2. ``FOLLOWSCORE_CONFIG_DIR`` environment variable
+3. ``$FOLLOWSCORE_DATA_DIR/config/`` (when ``interests.yaml`` or ``policy.yaml`` exists)
+4. generic ``config/*.example.yaml`` files shipped with the repository / package
 """
 
 from __future__ import annotations
@@ -24,10 +29,14 @@ REPO_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 PACKAGED_CONFIG_DIR = Path(__file__).resolve().parent / "examples"
 
 DEFAULT_POLICY: dict[str, Any] = {
+    "signals": {
+        "post_weight": 1.0,
+        "bio_weight": 0.25,
+    },
     "affinity": {
         "strong_saves": 5,
         "moderate_saves": 1,
-        "strong_kinds": ["reply", "quote", "dm"],
+        "strong_kinds": ["like", "repost", "reply", "quote", "dm"],
     },
     "recency": {
         "engagement_half_life_days": 180,
@@ -38,7 +47,7 @@ DEFAULT_POLICY: dict[str, Any] = {
         "high_volume_posts_per_day": 20,
         "repost_heavy_ratio": 0.7,
     },
-    "model": {"l2": 1.0, "folds": 5, "seed": 7},
+    "model": {"l2": 1.0, "folds": 5, "seed": 7, "min_labels_per_class": 10},
     "buckets": {"likely_keep_prob": 0.60, "likely_cut_prob": 0.40, "ask_batch_size": 20},
     "prominence": {"prominent_followers": 50000},
     "target_following": None,
@@ -57,12 +66,24 @@ def data_dir(override: str | os.PathLike[str] | None = None) -> Path:
     return Path.home() / ".local" / "share" / "followscore"
 
 
-def config_dir(override: str | os.PathLike[str] | None = None) -> Path | None:
-    """Resolve the private config directory, if one is configured."""
+def config_dir(
+    override: str | os.PathLike[str] | None = None,
+    data_override: str | os.PathLike[str] | None = None,
+) -> Path | None:
+    """Resolve the private config directory.
+
+    Checks explicit override, then ``FOLLOWSCORE_CONFIG_DIR``, then
+    ``$FOLLOWSCORE_DATA_DIR/config/`` if a private YAML file exists there.
+    """
     if override:
         return Path(override).expanduser()
     env = os.environ.get("FOLLOWSCORE_CONFIG_DIR")
-    return Path(env).expanduser() if env else None
+    if env:
+        return Path(env).expanduser()
+    candidate = data_dir(data_override) / "config"
+    if (candidate / "interests.yaml").is_file() or (candidate / "policy.yaml").is_file():
+        return candidate
+    return None
 
 
 def db_path(data: Path) -> Path:
@@ -113,83 +134,93 @@ def word_boundary_pattern(pattern: str) -> str:
         raise ValueError("empty pattern")
     left = r"\b" if (p[0].isalnum() or p[0] == "_") else ""
     right = r"\b" if (p[-1].isalnum() or p[-1] == "_") else ""
-    # A trailing '?' quantifier is not a word char, fine. Handle patterns that
-    # already include boundaries gracefully.
-    if p.startswith(r"\b"):
-        left = ""
-    if p.endswith(r"\b"):
-        right = ""
     return f"{left}(?:{p}){right}"
 
 
-def compile_group(patterns: list[str]) -> re.Pattern[str] | None:
-    if not patterns:
+def compile_patterns(patterns: list[str]) -> re.Pattern[str] | None:
+    parts = [word_boundary_pattern(p) for p in patterns if str(p).strip()]
+    if not parts:
         return None
-    joined = "|".join(word_boundary_pattern(str(p)) for p in patterns)
-    return re.compile(joined, re.IGNORECASE)
+    return re.compile("|".join(parts), re.IGNORECASE)
 
 
-@dataclass
-class TopicGroup:
+@dataclass(frozen=True)
+class PatternGroup:
     name: str
     weight: float
-    patterns: list[str]
-    regex: re.Pattern[str] | None = None
+    patterns: tuple[str, ...]
+    regex: re.Pattern[str] | None
 
 
 @dataclass
 class Config:
-    interests: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_INTERESTS))
-    policy: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_POLICY))
-    pillars: list[TopicGroup] = field(default_factory=list)
-    off_topic: list[TopicGroup] = field(default_factory=list)
-    archetype_patterns: dict[str, re.Pattern[str] | None] = field(default_factory=dict)
+    interests: dict[str, Any]
+    policy: dict[str, Any]
+    pillars: list[PatternGroup] = field(default_factory=list)
+    off_topic: list[PatternGroup] = field(default_factory=list)
     archetype_priority: list[str] = field(default_factory=list)
-    sources: dict[str, str] = field(default_factory=dict)
+    archetype_patterns: dict[str, re.Pattern[str]] = field(default_factory=dict)
+    interests_path: Path | None = None
+    policy_path: Path | None = None
+    resolved_config_dir: Path | None = None
 
-    def policy_get(self, section: str, key: str) -> Any:
-        return self.policy.get(section, {}).get(key, DEFAULT_POLICY[section][key])
+    def policy_get(self, *keys: str, default: Any = None) -> Any:
+        cur: Any = self.policy
+        for key in keys:
+            if not isinstance(cur, dict) or key not in cur:
+                return default
+            cur = cur[key]
+        return cur
 
 
-def _groups(raw: dict[str, Any] | None) -> list[TopicGroup]:
-    groups: list[TopicGroup] = []
+def _build_groups(raw: dict[str, Any]) -> list[PatternGroup]:
+    groups: list[PatternGroup] = []
     for name, spec in (raw or {}).items():
         if isinstance(spec, list):
-            spec = {"patterns": spec}
-        patterns = [str(p) for p in (spec.get("patterns") or [])]
-        groups.append(
-            TopicGroup(
-                name=str(name),
-                weight=float(spec.get("weight", 1.0)),
-                patterns=patterns,
-                regex=compile_group(patterns),
-            )
-        )
+            weight, patterns = 1.0, [str(p) for p in spec]
+        elif isinstance(spec, dict):
+            weight = float(spec.get("weight", 1.0))
+            patterns = [str(p) for p in (spec.get("patterns") or [])]
+        else:
+            continue
+        groups.append(PatternGroup(name, weight, tuple(patterns), compile_patterns(patterns)))
     return groups
 
 
 def load_config(
     cfg_dir: str | os.PathLike[str] | None = None,
     *,
-    interests_path: str | os.PathLike[str] | None = None,
-    policy_path: str | os.PathLike[str] | None = None,
+    data_override: str | os.PathLike[str] | None = None,
 ) -> Config:
-    """Load interests and policy configuration."""
-    resolved = config_dir(cfg_dir)
-    ipath = Path(interests_path) if interests_path else _find_config("interests", resolved)
-    ppath = Path(policy_path) if policy_path else _find_config("policy", resolved)
-    interests = _deep_merge(DEFAULT_INTERESTS, _load_yaml(ipath) if ipath else {})
-    policy = _deep_merge(DEFAULT_POLICY, _load_yaml(ppath) if ppath else {})
-    cfg = Config(interests=interests, policy=policy)
-    cfg.pillars = _groups(interests.get("pillars"))
-    cfg.off_topic = _groups(interests.get("off_topic"))
-    arche = interests.get("archetypes") or {}
-    priority = list(arche.get("priority") or [k for k in arche if k != "priority"])
-    cfg.archetype_priority = [str(p) for p in priority]
-    for name in cfg.archetype_priority:
-        cfg.archetype_patterns[name] = compile_group([str(p) for p in arche.get(name) or []])
-    cfg.sources = {
-        "interests": str(ipath) if ipath else "defaults",
-        "policy": str(ppath) if ppath else "defaults",
-    }
-    return cfg
+    """Load interests and policy YAML, merging defaults and compiling regexes."""
+    resolved = config_dir(cfg_dir, data_override=data_override)
+    interests_path = _find_config("interests", resolved)
+    policy_path = _find_config("policy", resolved)
+    interests = _deep_merge(
+        DEFAULT_INTERESTS, _load_yaml(interests_path) if interests_path else {}
+    )
+    policy = _deep_merge(DEFAULT_POLICY, _load_yaml(policy_path) if policy_path else {})
+
+    arch_raw = interests.get("archetypes") or {}
+    priority = [str(a) for a in arch_raw.get("priority", [])]
+    arch_patterns: dict[str, re.Pattern[str]] = {}
+    for name, pats in arch_raw.items():
+        if name == "priority" or not isinstance(pats, list):
+            continue
+        compiled = compile_patterns([str(p) for p in pats])
+        if compiled is not None:
+            arch_patterns[name] = compiled
+            if name not in priority:
+                priority.append(name)
+
+    return Config(
+        interests=interests,
+        policy=policy,
+        pillars=_build_groups(interests.get("pillars") or {}),
+        off_topic=_build_groups(interests.get("off_topic") or {}),
+        archetype_priority=priority,
+        archetype_patterns=arch_patterns,
+        interests_path=interests_path,
+        policy_path=policy_path,
+        resolved_config_dir=resolved,
+    )

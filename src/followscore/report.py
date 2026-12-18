@@ -17,6 +17,7 @@ CSV_COLUMNS = [
     "keep_prob",
     "affinity",
     "readwise_saves",
+    "cached_posts",
     "archetype",
     "top_pillars",
     "followers",
@@ -37,6 +38,7 @@ def _row(score: dict[str, Any]) -> dict[str, Any]:
         "keep_prob": "" if score["keep_prob"] is None else f"{score['keep_prob']:.3f}",
         "affinity": f.get("affinity", ""),
         "readwise_saves": f.get("readwise_saves", 0),
+        "cached_posts": f.get("cached_post_count", 0),
         "archetype": f.get("archetype", ""),
         "top_pillars": " ".join(top),
         "followers": f.get("followers", 0),
@@ -77,6 +79,7 @@ def render_markdown(
     run_id: str,
     metrics: dict[str, Any] | None = None,
     ask_batch_size: int = 20,
+    cold_start: bool = False,
 ) -> str:
     counts = Counter(s["bucket"] for s in scores)
     lines = [
@@ -89,10 +92,15 @@ def render_markdown(
     if plan.get("target_following") is not None:
         lines.append(f"- Target: {plan['target_following']}")
     lines.append(f"- Projected after suggested cuts: {plan['projected_following']}")
+    if cold_start:
+        lines.append(
+            "- Mode: **cold-start** (heuristics + affinity + judge; log keep/cut decisions "
+            "with `followscore decide` to train the learned model)"
+        )
     lines += ["", "| Bucket | Accounts |", "|---|---|"]
     for b in BUCKET_ORDER:
         lines.append(f"| {b} | {counts.get(b, 0)} |")
-    if metrics:
+    if metrics and not cold_start:
         lines += ["", "## Model (cross-validated)", ""]
         for k in ("n", "positives", "negatives", "folds", "oof_auc", "oof_brier"):
             v = metrics.get(k)
@@ -105,8 +113,10 @@ def render_markdown(
         if not rows:
             lines.append("_none_")
             return
-        lines.append("| Handle | P(keep) | Affinity | Saves | Archetype | Pillars | Reason |")
-        lines.append("|---|---|---|---|---|---|---|")
+        lines.append(
+            "| Handle | P(keep) | Affinity | Saves | Posts | Archetype | Pillars | Reason |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|")
         for s in rows:
             r = _row(s)
             lines.append(
@@ -118,6 +128,7 @@ def render_markdown(
                         "keep_prob",
                         "affinity",
                         "readwise_saves",
+                        "cached_posts",
                         "archetype",
                         "top_pillars",
                         "reason",

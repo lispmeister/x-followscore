@@ -1,6 +1,6 @@
 """Map four-axis signals, model probability, judge output and overrides to buckets.
 
-Buckets: ``Protect``, ``Likely keep``, ``Ask``, ``Likely cut``.
+Buckets: Protect, Likely keep, Ask, Likely cut.
 
 The live following count comes from the latest snapshot (or a freshly recorded
 live count), never from a stale side file, so cut backfill cannot be triggered
@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import Config
-from .features import AccountFeatures
+from .features import AccountFeatures, strong_kinds_from_config
 from .ingest import parse_time
 from .store import Store
 
@@ -40,7 +40,7 @@ def following_count(store: Store) -> tuple[int, str]:
     """Current following count and its source.
 
     Uses the latest following snapshot. A live count recorded via
-    ``set_live_following`` is used only if it was fetched at or after the latest
+    set_live_following is used only if it was fetched at or after the latest
     snapshot; older live counts are ignored as stale.
     """
     snap = store.latest_snapshot()
@@ -65,6 +65,7 @@ def classify(
     keep_thr = float(cfg.policy_get("buckets", "likely_keep_prob"))
     cut_thr = float(cfg.policy_get("buckets", "likely_cut_prob"))
     prominent = int(cfg.policy_get("prominence", "prominent_followers"))
+    strong_kinds = strong_kinds_from_config(cfg)
     on_pillar = f.pillar_total > 0
     off_topic = f.off_topic_total > 0 and not on_pillar
 
@@ -79,7 +80,7 @@ def classify(
         why = []
         if f.readwise_saves >= int(cfg.policy_get("affinity", "strong_saves")):
             why.append(f"{f.readwise_saves} deduplicated Readwise saves")
-        strong = sorted(set(f.engagement_kinds) & {"reply", "quote", "dm"})
+        strong = sorted(set(f.engagement_kinds) & strong_kinds)
         if strong:
             why.append("you " + "/".join(strong) + " them")
         return Verdict(
@@ -89,16 +90,33 @@ def classify(
     # 2. Judge suggestion (optional), used as supporting evidence only.
     judge_bucket = (judge or {}).get("suggested_bucket")
 
-    # 3. Likely keep: on-pillar builders/founders/analysts, or high model probability.
+    # 3. Likely keep: on-pillar builders, post-verified on-pillar, or high model prob.
     if (
         on_pillar
         and f.archetype in BUILDER_ARCHETYPES
-        and (f.followers >= prominent or f.affinity == "A1" or (keep_prob or 0) >= keep_thr)
+        and (
+            f.followers >= prominent
+            or f.affinity == "A1"
+            or f.post_topic_hits > 0
+            or (keep_prob or 0) >= keep_thr
+        )
     ):
         return Verdict(
             f.user_id,
             LIKELY_KEEP,
             f"on-pillar {f.archetype.replace('_', '/')} ({', '.join(f.top_pillars)})",
+            keep_prob,
+        )
+    if (
+        keep_prob is None
+        and f.post_topic_hits > 0
+        and not off_topic
+        and f.archetype not in NOISE_ARCHETYPES
+    ):
+        return Verdict(
+            f.user_id,
+            LIKELY_KEEP,
+            f"on-pillar posts ({', '.join(f.top_pillars)})",
             keep_prob,
         )
     if keep_prob is not None and keep_prob >= keep_thr and not off_topic:
@@ -150,6 +168,8 @@ def classify(
         bits.append("moderate affinity")
     if keep_prob is not None:
         bits.append(f"model {keep_prob:.2f}")
+    if f.cached_post_count == 0:
+        bits.append("no cached posts")
     if not f.description.strip():
         bits.append("empty bio")
     return Verdict(f.user_id, ASK, "; ".join(bits) or "uncertain", keep_prob)
@@ -164,7 +184,7 @@ def plan_cuts(
     """Summarize suggested cuts against the target, with a stale-count-safe backfill.
 
     Backfill from the Ask bucket only happens when a target is configured and the
-    *current* following count (latest snapshot / fresh live count) is above it.
+    current following count (latest snapshot / fresh live count) is above it.
     Protected accounts are never backfilled.
     """
     count, source = following_count(store)

@@ -1,7 +1,14 @@
 from pathlib import Path
 
 from followscore.config import load_config
-from followscore.features import affinity_tier, build_features, topic_scores
+from followscore.features import (
+    AccountFeatures,
+    affinity_tier,
+    build_features,
+    model_feature_names,
+    model_vector,
+    topic_scores,
+)
 from followscore.ingest import (
     ingest_activity,
     ingest_decisions,
@@ -51,10 +58,76 @@ def test_affinity_tiers_are_tiered() -> None:
     assert affinity_tier(1, set(), CFG) == "A1"
     assert affinity_tier(4, set(), CFG) == "A1"
     assert affinity_tier(5, set(), CFG) == "A2"
-    assert affinity_tier(0, {"like"}, CFG) == "A1"
+    # Bookmark/mention are moderate (A1); like/repost/reply/quote/dm are strong (A2).
+    assert affinity_tier(0, {"bookmark"}, CFG) == "A1"
+    assert affinity_tier(0, {"mention"}, CFG) == "A1"
+    assert affinity_tier(0, {"like"}, CFG) == "A2"
+    assert affinity_tier(0, {"repost"}, CFG) == "A2"
     assert affinity_tier(0, {"quote"}, CFG) == "A2"
     assert affinity_tier(0, {"reply"}, CFG) == "A2"
-    assert affinity_tier(0, set(), CFG, logged_keep=True) == "A2"
+    assert affinity_tier(0, {"dm"}, CFG) == "A2"
+
+
+def test_label_leak_guard_kept_decision_never_mutates_model_features(
+    store: Store, raw_dir: Path
+) -> None:
+    """Regression test for v9.0 label leak: logging 'keep' must NOT set affinity_a2."""
+    ingest_following(store, raw_dir / "following_current.jsonl", taken_at="2026-12-10T00:00:00Z")
+    before = build_features(store, CFG)["106"]
+    vec_before = model_vector(before, CFG)
+    assert before.affinity == "A0"
+
+    store.add_decision(
+        "keep", user_id="106", username="frank_cryptic", decided_at="2026-12-11T00:00:00Z"
+    )
+    store.commit()
+
+    after = build_features(store, CFG)["106"]
+    vec_after = model_vector(after, CFG)
+    assert after.decision == "keep"
+    assert after.affinity == "A0"
+    assert vec_after == vec_before
+    idx_a2 = model_feature_names(CFG).index("affinity_a2")
+    assert vec_after[idx_a2] == 0.0
+    # Policy layer still hard-protects logged keeps independently of model features.
+    assert classify(after, CFG).bucket == PROTECT
+
+
+def test_post_first_scoring_beats_weak_bio(store: Store) -> None:
+    """Posts are the primary content signal (weight 1.0); bios are a weak prior (0.25)."""
+    store.upsert_account(
+        {
+            "user_id": "201",
+            "username": "bio_only",
+            "name": "Bio Only",
+            "description": "Nuclear fusion reactors.",
+        },
+        observed_at="2026-12-10T00:00:00Z",
+    )
+    store.upsert_account(
+        {"user_id": "202", "username": "post_only", "name": "Post Only", "description": ""},
+        observed_at="2026-12-10T00:00:00Z",
+    )
+    store.upsert_account_post(
+        "p202_1",
+        "202",
+        created_at="2026-12-09T00:00:00Z",
+        text="New benchmark on nuclear fusion reactors and plasma confinement.",
+        source="account_posts",
+    )
+    store.add_snapshot(["201", "202"], "2026-12-10T00:00:00Z")
+    store.commit()
+
+    feats = build_features(store, CFG)
+    f_bio = feats["201"]
+    f_post = feats["202"]
+    assert f_bio.bio_topic_hits == 1 and f_bio.post_topic_hits == 0
+    assert f_post.bio_topic_hits == 0 and f_post.post_topic_hits == 1
+    assert f_post.cached_post_count == 1
+    assert len(f_post.recent_posts) == 1
+    assert f_post.pillars["energy_nuclear"] > f_bio.pillars["energy_nuclear"] * 3.0
+    # In cold-start mode, post-verified on-pillar account is Likely keep.
+    assert classify(f_post, CFG).bucket == LIKELY_KEEP
 
 
 def test_four_axes_on_synthetic_follows(store: Store, raw_dir: Path) -> None:
@@ -64,10 +137,11 @@ def test_four_axes_on_synthetic_follows(store: Store, raw_dir: Path) -> None:
     alice = feats["101"]
     assert alice.pillars["software_open_source"] > 0
     assert alice.archetype == "builder_researcher"
+    # alice was reposted -> A2; bob was quoted -> A2; laura was liked -> A2; grace bookmarked -> A1
     assert alice.decision == "keep" and alice.affinity == "A2"
-    # laura was liked -> A1; erin was quoted -> A2
-    assert feats["112"].affinity == "A1"
+    assert feats["112"].affinity == "A2"
     assert feats["105"].affinity == "A2"
+    assert feats["107"].affinity == "A1"
     assert feats["109"].dormant
     assert feats["110"].pillars["space"] == 0.0
 
@@ -83,20 +157,18 @@ def test_policy_buckets(store: Store, raw_dir: Path, tmp_path: Path) -> None:
     feats = build_features(store, CFG)
     verdicts = {uid: classify(f, CFG) for uid, f in feats.items()}
     assert verdicts["101"].bucket == PROTECT  # logged keep
-    assert verdicts["105"].bucket == PROTECT  # quoted -> A2
+    assert verdicts["105"].bucket == PROTECT  # quoted/liked -> A2
     assert verdicts["108"].bucket == PROTECT  # never-touch
     assert verdicts["106"].bucket == PROTECT  # known identity, cryptic bio
-    assert verdicts["112"].bucket == LIKELY_KEEP  # on-pillar builder, liked
+    assert verdicts["112"].bucket == PROTECT  # liked -> strong signal A2
     assert verdicts["109"].bucket == LIKELY_CUT  # dormant, off-pillar, no affinity
-    # a single Readwise save is only moderate affinity: never hard-protected by itself
+    # a single Readwise save + bookmark is only moderate affinity (A1): never hard-protected
     grace = feats["107"]
     assert grace.readwise_saves == 1 and grace.affinity == "A1"
     assert verdicts["107"].bucket != PROTECT
 
 
 def test_single_save_does_not_protect_and_high_followers_do_not_protect() -> None:
-    from followscore.features import AccountFeatures
-
     f = AccountFeatures(
         user_id="1",
         username="carol_promo",

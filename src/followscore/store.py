@@ -7,6 +7,7 @@ Tables
 ``account_history`` every observed profile version (append-only)
 ``snapshots`` / ``snapshot_members``  following-list snapshots
 ``posts_index``     post id -> author, used to attribute quote-posts / replies
+``account_posts``   authored/observed posts per account (primary content signal)
 ``engagements``     timestamped events: like, bookmark, repost, quote, reply, mention, dm
 ``readwise_saves``  one row per (canonical source, author) save, deduplicated
 ``decisions``       keep / cut / never_touch / known_identity history with waves
@@ -24,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -79,6 +80,20 @@ CREATE TABLE IF NOT EXISTS posts_index (
     author_id TEXT,
     author_username TEXT
 );
+CREATE TABLE IF NOT EXISTS account_posts (
+    post_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    created_at TEXT,
+    text TEXT,
+    is_repost INTEGER DEFAULT 0,
+    is_reply INTEGER DEFAULT 0,
+    is_quote INTEGER DEFAULT 0,
+    metrics_json TEXT,
+    source TEXT,
+    ingested_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_account_posts_user ON account_posts(user_id);
+
 
 CREATE TABLE IF NOT EXISTS engagements (
     engagement_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -371,6 +386,110 @@ class Store:
         ).fetchone()
         return (row["author_id"], row["author_username"]) if row else None
 
+
+    # -- account posts -----------------------------------------------------
+    def upsert_account_post(
+        self,
+        post_id: str | None,
+        user_id: str | None,
+        *,
+        created_at: str | None = None,
+        text: str | None = None,
+        is_repost: bool = False,
+        is_reply: bool = False,
+        is_quote: bool = False,
+        metrics: dict[str, Any] | None = None,
+        source: str | None = None,
+    ) -> bool:
+        if not post_id or not user_id:
+            return False
+        clean_text = text.strip() if isinstance(text, str) else None
+        if clean_text == "":
+            clean_text = None
+        metrics_json = (
+            json.dumps(metrics, sort_keys=True) if isinstance(metrics, dict) and metrics else None
+        )
+        self.conn.execute(
+            "INSERT INTO account_posts("
+            "post_id, user_id, created_at, text, is_repost, is_reply, is_quote, "
+            "metrics_json, source, ingested_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(post_id) DO UPDATE SET "
+            "user_id = COALESCE(NULLIF(account_posts.user_id, ''), excluded.user_id), "
+            "created_at = COALESCE(account_posts.created_at, excluded.created_at), "
+            "text = CASE WHEN excluded.text IS NOT NULL AND length(excluded.text) > "
+            "COALESCE(length(account_posts.text), 0) "
+            "THEN excluded.text ELSE account_posts.text END, "
+            "is_repost = MAX(account_posts.is_repost, excluded.is_repost), "
+            "is_reply = MAX(account_posts.is_reply, excluded.is_reply), "
+            "is_quote = MAX(account_posts.is_quote, excluded.is_quote), "
+            "metrics_json = COALESCE(excluded.metrics_json, account_posts.metrics_json), "
+            "source = COALESCE(account_posts.source, excluded.source)",
+            (
+                str(post_id),
+                str(user_id),
+                created_at,
+                clean_text,
+                int(bool(is_repost)),
+                int(bool(is_reply)),
+                int(bool(is_quote)),
+                metrics_json,
+                source,
+                utcnow(),
+            ),
+        )
+        return True
+
+    def account_posts(
+        self, user_id: str | None = None, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        if user_id is not None:
+            sql = (
+                "SELECT * FROM account_posts WHERE user_id = ? "
+                "ORDER BY COALESCE(created_at, '') DESC, post_id DESC"
+            )
+            params: tuple[Any, ...] = (str(user_id),)
+        else:
+            sql = "SELECT * FROM account_posts ORDER BY COALESCE(created_at, '') DESC, post_id DESC"
+            params = ()
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        out: list[dict[str, Any]] = []
+        for r in self.conn.execute(sql, params):
+            d = dict(r)
+            d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
+            d["is_repost"] = bool(d["is_repost"])
+            d["is_reply"] = bool(d["is_reply"])
+            d["is_quote"] = bool(d["is_quote"])
+            out.append(d)
+        return out
+
+    def account_posts_by_user(
+        self, user_ids: Iterable[str] | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        if user_ids is not None:
+            id_set = {str(u) for u in user_ids}
+            if not id_set:
+                return out
+            rows = self.conn.execute(
+                "SELECT * FROM account_posts ORDER BY COALESCE(created_at, '') DESC, post_id DESC"
+            )
+            for r in rows:
+                uid = r["user_id"]
+                if uid not in id_set:
+                    continue
+                d = dict(r)
+                d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
+                d["is_repost"] = bool(d["is_repost"])
+                d["is_reply"] = bool(d["is_reply"])
+                d["is_quote"] = bool(d["is_quote"])
+                out.setdefault(uid, []).append(d)
+            return out
+        for d in self.account_posts():
+            out.setdefault(d["user_id"], []).append(d)
+        return out
+
     # -- engagements -------------------------------------------------------
     def add_engagement(
         self,
@@ -542,6 +661,7 @@ class Store:
             "snapshots",
             "snapshot_members",
             "posts_index",
+            "account_posts",
             "engagements",
             "readwise_saves",
             "decisions",

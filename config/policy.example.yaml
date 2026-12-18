@@ -1,13 +1,20 @@
 # Example policy and model configuration for followscore.
-# Copy into your private FOLLOWSCORE_CONFIG_DIR as policy.yaml and adjust.
+# Copy into your private FOLLOWSCORE_DATA_DIR/config/ as policy.yaml and adjust.
+
+# Signal weights: posts are the primary content signal; bios are a weak prior.
+signals:
+  post_weight: 1.0
+  bio_weight: 0.25
 
 # Personal affinity tiers, computed from DEDUPLICATED Readwise saves and your
 # own X activity. A save is one canonical source (a post, thread or document),
 # so the same post saved as a highlight, a Reader doc and a DM counts once.
+# Any post from an account that you liked, reposted, replied to, quoted, or
+# exchanged DMs with is a strong personal signal (A2).
 affinity:
   strong_saves: 5        # A2: >= 5 deduplicated saves
-  moderate_saves: 1      # A1: >= 1 deduplicated save, or any like/bookmark
-  strong_kinds: [reply, quote, dm]   # any of these from you -> A2
+  moderate_saves: 1      # A1: >= 1 deduplicated save, or any bookmark/mention
+  strong_kinds: [like, repost, reply, quote, dm]
 
 # Recency decay half-lives in days.
 recency:
@@ -25,12 +32,13 @@ model:
   l2: 1.0
   folds: 5
   seed: 7
+  min_labels_per_class: 10  # below this, score runs cleanly in cold-start mode
 
 # Bucket thresholds on the model's keep probability.
 buckets:
   likely_keep_prob: 0.60
   likely_cut_prob: 0.40
-  ask_batch_size: 20        # most uncertain accounts surfaced per weekly review
+  ask_batch_size: 20        # most uncertain accounts surfaced per review
 
 prominence:
   prominent_followers: 50000   # used only as a tiebreaker for on-pillar builders

@@ -1,138 +1,97 @@
 # x-followscore
 
-A four-axis engine for triaging the accounts you follow on X. It reads exported
-snapshots and activity files, scores every account you currently follow, and
-suggests which accounts to **Protect**, **Likely keep**, **Ask** about, or
-**Likely cut**.
+Post-first, four-axis X following triage and scoring engine.
 
-It only makes suggestions. It never calls X or Readwise and never follows,
-unfollows, blocks, or posts anything.
+`followscore` is an offline Python CLI and library built for humans and AI agents (Grok Bot, Claude, ChatGPT). It ingests exported X and Readwise snapshots into a single local SQLite store, scores accounts primarily from what they actually post and how you engage with them, and outputs structured triage batches (**Protect**, **Likely keep**, **Ask**, **Likely cut**). It never calls external APIs or modifies who you follow.
 
-## The four axes
+For an agent-ready operational playbook, see [`SKILL.md`](SKILL.md). For contributor/agent rules and policy invariants, see [`AGENTS.md`](AGENTS.md).
 
-| Axis | What it captures |
-|---|---|
-| **Topic pillar** | Multi-label topic scores from configurable word-boundary patterns (for example AI research, open-source systems, space, nuclear energy, synthetic fuels, philosophy, science). Off-topic flags such as promo accounts are scored separately. |
-| **Account archetype** | builder/researcher, founder/operator, domain analyst, curator/commentator, company/brand, media/aggregator, dormant, or unknown. |
-| **Personal affinity** | `A2` strong, `A1` moderate, `A0` none, plus an optional user-confirmed `known_identity` flag for people you know whose bios are cryptic. Readwise saves are counted as *deduplicated canonical sources* with tiered thresholds. |
-| **Feed cost** | Posting volume, dormancy, and noise flags, used as a tiebreaker. |
-
-A standardized, recency-weighted logistic model learns from your own keep/cut
-history. An optional LLM judge applies a structured rubric with few-shot
-examples from that history. The policy layer combines all of these signals
-with your never-touch and keep overrides.
-
-## What v9 fixes
-
-- **Bios kept on negative training rows.** Profiles are merged across snapshots
-  and every observed version is kept in `account_history`, so accounts you
-  unfollowed keep the bio they had when you followed them.
-- **Likes and bookmarks with list-shaped `users`.** `users` payloads are indexed
-  whether they arrive as a list or as a dict keyed by id, so liked and
-  bookmarked accounts are no longer dropped.
-- **Quote-posts captured.** Quoted authors are resolved from `includes`, from
-  the expanded URL of the quoted post, or from a post-to-author index built
-  from likes, bookmarks, snapshots, and posts. Quotes that can't be attributed
-  are counted as `quote_unresolved` instead of being guessed.
-- **Readwise saves deduplicated and resolved.** Highlights, Reader docs, and DM
-  saves of the same post or document count once. Authors are matched by handle,
-  then by normalized display name, then by profile domain (only when the match
-  is unique).
-- **Tiered affinity, no blanket popularity protection.** One Readwise save is
-  moderate affinity (`A1`), not protection. Strong affinity (`A2`) needs 5 or
-  more deduplicated saves, a reply, quote, or DM from you, or a logged keep.
-  Follower count is only a log-scaled feature and a tiebreaker.
-- **Standardized model.** Features are z-scored on the training fold,
-  evaluation uses stratified k-fold cross-validation with AUC, Brier score, and
-  a calibration table, and feature weights are reported on a common scale.
-- **Word-boundary topic matching.** `space` no longer matches `workspace`, and
-  `energy` alone is not treated as nuclear.
-- **Live following count from the latest snapshot.** A recorded live count is
-  used only if it was fetched at or after the latest snapshot, so a stale count
-  can't trigger extra backfill cuts. Protected accounts are never backfilled.
-
-## Installation
-
-Requires Python 3.11+. The only runtime dependencies are `numpy` and `pyyaml`.
+## Install
 
 ```bash
-git clone https://github.com/lispmeister/x-followscore
-cd x-followscore
-python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-pytest -v
 ```
 
-## Privacy model
+Python 3.11+ with only `numpy` and `pyyaml` at runtime.
 
-This repository holds only code, tests with invented accounts, and generic
-example configuration. Your data and your configuration live outside it:
+## Quick start (one environment variable)
 
-| Variable | Purpose | Default |
-|---|---|---|
-| `FOLLOWSCORE_DATA_DIR` | Snapshots, exports, decision logs, the SQLite store, models, and reports | `~/.local/share/followscore` |
-| `FOLLOWSCORE_CONFIG_DIR` | Your private `interests.yaml` and `policy.yaml` | falls back to `config/*.example.yaml` |
-
-`.gitignore` excludes databases, JSONL/CSV/TSV exports, env files, snapshots,
-Readwise exports, and private YAML configs. CI also fails if any data file is
-tracked. DM input stores only who you interacted with and when, never message
-content.
-
-## CLI usage
+Keep all private data and private config **outside** the repository:
 
 ```bash
-export FOLLOWSCORE_DATA_DIR=~/.local/share/followscore
-export FOLLOWSCORE_CONFIG_DIR=~/.config/followscore   # optional
-
+export FOLLOWSCORE_DATA_DIR=~/followscore-data
 followscore init
-
-# Following snapshots: ingest older ones too, so unfollowed accounts keep their bios.
-followscore ingest --following old_following.jsonl --snapshot-at 2026-11-15T00:00:00Z
-followscore ingest --following following.jsonl \
-  --likes likes.json --bookmarks bookmarks.json --posts my_posts.json \
-  --readwise-highlights highlights.json --reader-docs reader_docs.json \
-  --readwise-dm-saves dm_saves.json --decisions decisions.csv \
-  --never-touch never_touch.txt --known-identity known.txt
-
-followscore train            # cross-validated AUC / Brier + feature weights
-followscore score            # bucket every current follow
-followscore report           # Markdown + CSV triage report in $FOLLOWSCORE_DATA_DIR/reports
-followscore stats
 ```
 
-`followscore score --judge mock` runs the offline mock judge.
-`followscore score --judge-labels labels.json` loads judge answers produced by
-an external LLM from the rubric prompt that `followscore.judge` builds.
+`followscore init` creates `$FOLLOWSCORE_DATA_DIR/config/interests.yaml` and `$FOLLOWSCORE_DATA_DIR/config/policy.yaml`, which are **auto-discovered** automatically (you can still override with `FOLLOWSCORE_CONFIG_DIR` or `--config-dir`).
 
-### Input formats
+```bash
+# 1. Ingest exports (either auto-detected from a folder or via explicit flags)
+followscore ingest --raw-dir "$FOLLOWSCORE_DATA_DIR/raw"
+# or explicitly:
+followscore ingest \
+  --following following.jsonl \
+  --likes likes.json \
+  --bookmarks bookmarks.json \
+  --posts my_posts.json \
+  --account-posts timeline_posts.json
 
-- **Following snapshot**: JSONL of user objects, a JSON list, or `{"data": [...]}`.
-- **Likes / bookmarks**: `{"posts": [...], "users": [...] | {id: user}}`.
-- **Your posts**: `{"posts": [...]}` with `referenced_tweets` /
-  `referenced_posts` (`retweeted`, `quoted`, `replied_to`).
-- **Readwise highlights**: `{"highlights": [...], "book_meta": {book_id: {...}}}`.
-- **Reader docs**: `{"docs": [...]}`.
-- **DM saves**: `[{"handle", "post_id", "ts"}]`.
-- **Decisions**: CSV with `date,handle,user_id,status`, where status is `kept`,
-  `unfollowed`, `suggested`, `never_touch`, or `known_identity`.
+# 2. Preflight check
+followscore doctor --json
 
-## Project layout
+# 3. Train (once you have enough keep/cut labels) and score (works day-one in cold-start mode)
+followscore train --json
+followscore score --json
+followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 
-```text
-src/followscore/
-  config.py     YAML pillars, archetypes, thresholds; data/config dir resolution
-  store.py      SQLite feature store keyed by user_id, with profile history
-  ingest.py     X snapshots, likes, bookmarks, posts (quotes), Readwise, decisions
-  features.py   four-axis features, affinity tiers, recency decay, training rows
-  model.py      standardized, recency-weighted L2 logistic regression + CV metrics
-  judge.py      LLM judge interface, rubric prompt, few-shot selection, mock judge
-  policy.py     buckets, overrides, live-count-safe cut planning
-  report.py     Markdown and CSV triage reports
-  cli.py        followscore init | ingest | train | score | report | stats
-config/         generic example configs
-tests/          synthetic fixtures and regression tests
+# 4. Pull recent posts when in doubt, judge in-session, triage, and log decisions
+followscore needs-posts --limit 30 --json
+followscore judge-export --bucket Ask --limit 30 --format prompt
+followscore judge-import judge_output.json --json
+followscore next-batch --limit 20 --json
+followscore decide --keep @example_builder --cut @example_noise --never-touch @example_friend
 ```
+
+## Scoring Policy & Default Weights
+
+All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/policy.example.yaml`. Override any of them in your private `policy.yaml`.
+
+### 1. Signal Hierarchy (Post-First)
+
+- **Authored / observed posts are the primary content signal** (`post_weight: 1.0`): topic pillars and off-topic flags are scored from an account's cached posts in `account_posts` (automatically captured from likes, bookmarks, referenced posts, and `--account-posts` timelines).
+- **Account bios are a weak fallback/prior** (`bio_weight: 0.25`): bios are often cryptic, ironic, or outdated, so bio-only matches carry one-quarter the weight of post evidence.
+- **Direct engagement is a strong personal signal**: any post from an account that you **liked, reposted, replied to, quoted, or exchanged DMs with** (`strong_kinds: [like, repost, reply, quote, dm]`) places the account in strong affinity (**A2**).
+- **On-demand post lookup**: when an account lands in **Ask** or **Likely cut** with fewer than 3 cached posts, run `followscore needs-posts` so your agent can fetch recent posts via its X connector and re-ingest them before deciding.
+- **Zero label leakage**: past `keep` / `cut` decisions are strictly training labels and policy overrides—they never mutate model input features such as `affinity_a2`.
+
+### 2. Four Axes & Affinity Tiers
+
+| Axis | Signals & Default Parameters |
+|---|---|
+| **Topic pillars** | Multi-label word-boundary regexes from `interests.yaml`, weighted `post_weight: 1.0` vs `bio_weight: 0.25` |
+| **Account archetype** | `builder_researcher`, `founder_operator`, `domain_analyst`, `curator_commentator`, `company_brand`, `media_aggregator`, `dormant`, `unknown` |
+| **Personal affinity** | **A2 (strong):** `strong_saves: 5`+ deduplicated Readwise saves OR any `strong_kinds` (`like`, `repost`, `reply`, `quote`, `dm`). **A1 (moderate):** `moderate_saves: 1`–4 saves OR `bookmark` / `mention`. **A0:** none. Plus optional `known_identity`. |
+| **Feed cost** | `high_volume_posts_per_day: 20`, `repost_heavy_ratio: 0.7`, dormancy (`dormant_after_days: 365`), and off-topic flags. |
+
+### 3. Bucket Rules & Thresholds
+
+| Bucket | Rule |
+|---|---|
+| **Protect** | Hard protections: `never_touch`, logged `keep`, `known_identity`, or strong affinity (**A2**). Never suggested for unfollow. |
+| **Likely keep** | On-pillar builder/founder/analyst (prominent `prominent_followers: 50000`, `A1`, post topic hit, or high model prob), post-verified on-pillar in cold-start, model `P(keep) >= 0.60` (`likely_keep_prob: 0.60`), or judge `Likely keep`. |
+| **Likely cut** | **A0** affinity with low probability (`P(keep) <= 0.40`, `likely_cut_prob: 0.40`, or cold-start): off-topic, noise archetype off-pillar, dormant off-pillar, or off-pillar low-prob. |
+| **Ask** | Everything uncertain; surfaced in batches of `ask_batch_size: 20` sorted closest to `P(keep) = 0.50`. |
+
+### 4. Recency & Learned Model Defaults
+
+- **Recency decay:** `engagement_half_life_days: 180`, `decision_half_life_days: 365`, `dormant_after_days: 365`.
+- **Model:** Standardized, recency-weighted L2 logistic regression with stratified cross-validation (`l2: 1.0`, `folds: 5`, `seed: 7`).
+- **Cold-start mode:** Below `min_labels_per_class: 10` keep/cut labels (or before `model.json` is trained), `followscore score` runs cleanly using post/bio heuristics, affinity tiers, and agent judge labels.
+
+## Privacy
+
+This repository contains **only** generic code, synthetic tests, and example configs. Never commit personal handles, user IDs, snapshots, CSVs, or SQLite databases.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT — see [`LICENSE`](LICENSE).
