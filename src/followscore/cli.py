@@ -2,7 +2,8 @@
 
 Commands:
   init, ingest, train, score, report, stats,
-  needs-posts, judge-export, judge-import, decide, next-batch, doctor.
+  needs-posts, judge-export, judge-import, decide, next-batch, doctor,
+  queue (add, list, status, next, done, rate-limit, remove).
 
 All private data is read from and written to FOLLOWSCORE_DATA_DIR (or
 --data-dir). Private config is auto-discovered from FOLLOWSCORE_CONFIG_DIR or
@@ -59,6 +60,7 @@ from .judge import (
 )
 from .model import LogisticModel, cross_validate
 from .policy import ASK, LIKELY_CUT, classify, following_count, plan_cuts
+from .queue import budget, mark_done, public_row, read_target_file, resolve_target
 from .report import render_markdown, sort_scores, write_csv, write_markdown
 from .store import Store, utcnow
 
@@ -595,6 +597,203 @@ def cmd_decide(args: argparse.Namespace) -> int:
     return 0
 
 
+def _queue_targets(args: argparse.Namespace) -> list[str]:
+    values = _split_csv_args(getattr(args, "targets", None))
+    if getattr(args, "from_file", None):
+        values.extend(read_target_file(args.from_file))
+    seen: set[str] = set()
+    out: list[str] = []
+    for v in values:
+        k = v.lstrip("@").lower()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(v)
+    return out
+
+
+def _emit(payload: dict[str, Any], as_json: bool, lines: list[str]) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print("\n".join(lines))
+
+
+def _label(row: dict[str, Any]) -> str:
+    if row.get("handle"):
+        return "@" + row["handle"]
+    return str(row.get("user_id"))
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    _, store, cfg = _open(args)
+    action = args.queue_command
+    as_json = bool(getattr(args, "json", False))
+    with store:
+        if action == "add":
+            counts: Counter[str] = Counter()
+            items = []
+            for target in _queue_targets(args):
+                key, handle = resolve_target(store, target)
+                if key is None:
+                    continue
+                result = store.queue_add(
+                    key, handle, note=args.note, approved_by=args.approved_by
+                )
+                counts[result] += 1
+                items.append({"input": target, "handle": handle, "result": result})
+            store.commit()
+            payload = {"queued": dict(counts), "total": len(items), "items": items}
+            payload["status"] = budget(store, cfg.policy)
+            _emit(
+                payload,
+                as_json,
+                [f"{_label(i)}: {i['result']}" for i in items]
+                + [f"pending: {payload['status']['pending']}"],
+            )
+            return 0
+
+        if action == "list":
+            rows = [public_row(r) for r in store.queue_list(args.status)]
+            payload = {"status": args.status, "count": len(rows), "items": rows}
+            _emit(
+                payload,
+                as_json,
+                [f"{_label(r)}\t{r['status']}\t{r['added_at']}" for r in rows]
+                or [f"no {args.status} queue items"],
+            )
+            return 0
+
+        if action == "status":
+            payload = budget(store, cfg.policy)
+            _emit(
+                payload,
+                as_json,
+                [
+                    f"pending: {payload['pending']}  done: {payload['done']}",
+                    f"unfollowed last 15m: {payload['unfollowed_last_15m']}"
+                    f" / {payload['limits']['max_per_15m']}",
+                    f"unfollowed last 60m: {payload['unfollowed_last_60m']}"
+                    f" / {payload['limits']['max_per_hour']}",
+                    f"allowed_now: {payload['allowed_now']}",
+                    f"backoff_active: {payload['backoff_active']}",
+                    f"next_available_at: {payload['next_available_at']}",
+                ],
+            )
+            return 0
+
+        if action == "next":
+            b = budget(store, cfg.policy)
+            n = b["allowed_now"] if args.limit is None else min(int(args.limit), b["allowed_now"])
+            rows = [public_row(r) for r in store.queue_list("pending")[: max(0, n)]]
+            payload = {
+                "accounts": rows,
+                "count": len(rows),
+                "allowed_now": b["allowed_now"],
+                "pending": b["pending"],
+                "wait_until": b["next_available_at"] if b["allowed_now"] == 0 else None,
+                "throttled_by": b["throttled_by"],
+                "min_delay_seconds": b["limits"]["min_delay_seconds"],
+                "max_delay_seconds": b["limits"]["max_delay_seconds"],
+            }
+            lines = [f"{_label(r)}" for r in rows]
+            if not rows:
+                lines.append(
+                    f"nothing to unfollow now (allowed_now={b['allowed_now']}, "
+                    f"pending={b['pending']}, wait_until={payload['wait_until']})"
+                )
+            lines.append(
+                f"use a random delay of {payload['min_delay_seconds']}-"
+                f"{payload['max_delay_seconds']} seconds between unfollows"
+            )
+            _emit(payload, as_json, lines)
+            return 0
+
+        if action == "done":
+            now = utcnow()
+            done, missing, not_pending = [], [], []
+            for target in _queue_targets(args):
+                key, _ = resolve_target(store, target)
+                row = store.queue_find(key) if key else None
+                if row is None:
+                    missing.append(target)
+                    continue
+                if row["status"] != "pending":
+                    not_pending.append({"input": target, "status": row["status"]})
+                    continue
+                done.append(
+                    mark_done(
+                        store,
+                        row,
+                        record_decision=not args.no_decide,
+                        note=args.note,
+                        now=now,
+                    )
+                )
+            store.commit()
+            payload = {
+                "done": done,
+                "count": len(done),
+                "decisions_logged": 0 if args.no_decide else len(done),
+                "not_in_queue": missing,
+                "not_pending": not_pending,
+                "status": budget(store, cfg.policy),
+            }
+            _emit(
+                payload,
+                as_json,
+                [f"done: {_label(r)}" for r in done]
+                + [f"not in queue: {m}" for m in missing]
+                + [f"not pending: {m['input']} ({m['status']})" for m in not_pending]
+                + [f"allowed_now: {payload['status']['allowed_now']}"],
+            )
+            return 0 if not missing else 1
+
+        if action == "rate-limit":
+            now = utcnow()
+            store.queue_add_event("rate_limited", occurred_at=now, detail=args.detail)
+            store.commit()
+            payload = {"recorded": "rate_limited", "occurred_at": now}
+            payload.update(budget(store, cfg.policy))
+            _emit(
+                payload,
+                as_json,
+                [
+                    f"rate limit recorded at {now}",
+                    f"backoff until: {payload['backoff_until']}",
+                ],
+            )
+            return 0
+
+        if action == "remove":
+            now = utcnow()
+            removed, missing = [], []
+            for target in _queue_targets(args):
+                key, _ = resolve_target(store, target)
+                row = store.queue_find(key) if key else None
+                if row is None or row["status"] != "pending":
+                    missing.append(target)
+                    continue
+                store.queue_set_status(row["user_id"], "removed", note=args.note, now=now)
+                removed.append(public_row({**row, "status": "removed", "updated_at": now}))
+            store.commit()
+            payload = {
+                "removed": removed,
+                "count": len(removed),
+                "not_pending": missing,
+                "status": budget(store, cfg.policy),
+            }
+            _emit(
+                payload,
+                as_json,
+                [f"removed: {_label(r)}" for r in removed]
+                + [f"not pending: {m}" for m in missing],
+            )
+            return 0 if not missing else 1
+
+    print(f"unknown queue command: {action}", file=sys.stderr)
+    return 2
+
+
 def cmd_next_batch(args: argparse.Namespace) -> int:
     _, store, _ = _open(args)
     wanted = _split_csv_args([args.buckets]) if args.buckets else [LIKELY_CUT, ASK]
@@ -884,6 +1083,43 @@ def build_parser() -> argparse.ArgumentParser:
     dr = sub.add_parser("doctor", help="preflight check of config, snapshots, coverage and model")
     dr.add_argument("--json", action="store_true", help="structured JSON output")
 
+    q = sub.add_parser(
+        "queue", help="offline unfollow queue and rolling rate-limit log (no X access)"
+    )
+    qsub = q.add_subparsers(dest="queue_command", required=True)
+    qa = qsub.add_parser("add", help="enqueue explicitly user-approved unfollows")
+    qa.add_argument("targets", nargs="*", help="handles or user ids (comma-separated ok)")
+    qa.add_argument("--from-file", help="txt (one per line) or CSV of handles/ids")
+    qa.add_argument("--note", help="optional note")
+    qa.add_argument("--approved-by", help="optional label for who approved the batch")
+    qa.add_argument("--json", action="store_true", help="structured JSON output")
+    ql = qsub.add_parser("list", help="list queued accounts")
+    ql.add_argument(
+        "--status", choices=["pending", "done", "skipped", "removed", "all"], default="pending"
+    )
+    ql.add_argument("--json", action="store_true", help="structured JSON output")
+    qs = qsub.add_parser("status", help="show queue counts and the current rate-limit budget")
+    qs.add_argument("--json", action="store_true", help="structured JSON output")
+    qn = qsub.add_parser("next", help="pending accounts that may be unfollowed right now")
+    qn.add_argument("--limit", type=int, help="maximum accounts to return")
+    qn.add_argument("--json", action="store_true", help="structured JSON output")
+    qd = qsub.add_parser("done", help="mark confirmed unfollows done and log the log event")
+    qd.add_argument("targets", nargs="+", help="handles or user ids")
+    qd.add_argument(
+        "--no-decide", action="store_true", help="do not record a cut decision for these accounts"
+    )
+    qd.add_argument("--note", help="optional note")
+    qd.add_argument("--json", action="store_true", help="structured JSON output")
+    qr = qsub.add_parser(
+        "rate-limit", help="record that X rate-limited or errored; starts the backoff cooldown"
+    )
+    qr.add_argument("--detail", help="what X showed (toast, error, challenge)")
+    qr.add_argument("--json", action="store_true", help="structured JSON output")
+    qrm = qsub.add_parser("remove", help="cancel pending queue items")
+    qrm.add_argument("targets", nargs="+", help="handles or user ids")
+    qrm.add_argument("--note", help="optional note")
+    qrm.add_argument("--json", action="store_true", help="structured JSON output")
+
     return p
 
 
@@ -902,6 +1138,7 @@ def main(argv: list[str] | None = None) -> int:
         "decide": cmd_decide,
         "next-batch": cmd_next_batch,
         "doctor": cmd_doctor,
+        "queue": cmd_queue,
     }
     return handlers[args.command](args)
 

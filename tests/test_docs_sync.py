@@ -73,3 +73,22 @@ def test_scoring_criteria_documented_up_front_in_readme_and_agents() -> None:
         assert text.index(heading) < len(text) // 2, f"{doc_name}: criteria section is not up front"
         missing = [t for t in tokens if t not in text]
         assert not missing, f"{doc_name} is missing scoring criteria: {missing}"
+
+
+def test_readme_and_agents_md_document_execution_defaults() -> None:
+    ex = DEFAULT_POLICY["execution"]
+    tokens = [f"{key}: {value}" for key, value in ex.items()]
+    for doc_name, heading in (
+        ("README.md", "## Safe Unfollow Execution & Rate-Limit Queue"),
+        ("AGENTS.md", "## Safe Unfollow Execution & Queue Invariant"),
+    ):
+        text = (ROOT / doc_name).read_text(encoding="utf-8")
+        assert heading in text, f"{doc_name} lacks the unfollow execution section"
+        missing = [tok for tok in tokens if tok not in text]
+        assert not missing, f"{doc_name} is missing execution defaults: {missing}"
+        assert "followscore queue" in text
+
+
+def test_readme_documents_grok_bot_setup() -> None:
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "## Setting Up & Authorizing Grok Bot" in text

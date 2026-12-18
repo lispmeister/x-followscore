@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Offline unfollow queue & rate-limit log:** `followscore queue add`
+  (with `--from-file`), `queue list`, `queue status`, `queue next`,
+  `queue done` (logs a `cut` decision unless `--no-decide`), `queue rate-limit`,
+  and `queue remove`, backed by new `unfollow_queue` and `unfollow_events`
+  SQLite tables and rolling 15-minute / 60-minute budget math. Purely offline:
+  no browser automation, X API credentials, or cookies.
+- `execution` policy defaults: `max_per_15m: 38`, `max_per_hour: 100`,
+  `rate_limit_backoff_minutes: 180`, `min_delay_seconds: 4`,
+  `max_delay_seconds: 12`.
+- Documentation sync tests also check the `execution` defaults in
+  `README.md` and `AGENTS.md`.
+
+### Documentation
+
+- `README.md`: new "Safe Unfollow Execution & Rate-Limit Queue" section
+  (queue commands, pacing defaults, browser-only execution principles) and
+  "Setting Up & Authorizing Grok Bot" section (read-only X access, one-time
+  browser sign-in, explicit approval gate, optional scheduled routines).
+- `AGENTS.md`: new "Safe Unfollow Execution & Queue Invariant" section.
+- `SKILL.md`: queue drain workflow (`queue add` -> `queue next` -> browser
+  unfollow -> `queue done` / `queue rate-limit`).
+
 ### Fixed
 
 - **Post-cache bias:** fetching recent posts for uncertain accounts inflated

@@ -59,6 +59,17 @@ DEFAULT_POLICY: dict[str, Any] = {
     # Locked/private (protected) X accounts are a strong signal to unfollow:
     # route them to Likely cut unless they have A2 affinity or known_identity.
     "protected_account_cut": True,
+    # Safe unfollow execution: offline queue pacing and rate-limit log.
+    # followscore never performs unfollows itself; these limits tell the
+    # browser-driving agent how many approved unfollows are allowed right now
+    # and how long to wait between them.
+    "execution": {
+        "max_per_15m": 38,
+        "max_per_hour": 100,
+        "rate_limit_backoff_minutes": 180,
+        "min_delay_seconds": 4,
+        "max_delay_seconds": 12,
+    },
     "target_following": None,
 }
 

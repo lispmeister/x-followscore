@@ -91,3 +91,31 @@ followscore decide --keep @alice --cut @bob,@carol --known @erin --json
 ```
 
 Keeps and cuts you log here train the model and calibrate the judge; they do not lock an account into Protect. After logging ~10 keeps and ~10 cuts, run `followscore train --json` to activate the personalized model. Execute approved unfollows only with explicit user confirmation and human-paced rate limits.
+
+## Step 7: Drain the Approved Unfollow Queue
+
+Only after the user explicitly approves a list of accounts to unfollow:
+
+```bash
+# 1. Enqueue exactly the approved accounts
+followscore queue add @bob @carol --note "approved batch" --json
+
+# 2. Ask what may be unfollowed right now
+followscore queue next --limit 30 --json
+```
+
+3. If `allowed_now` is 0, wait until `wait_until` before the next round.
+4. In the signed-in browser, unfollow each returned account directly from `x.com/<your-handle>/following`, waiting a random `min_delay_seconds` to `max_delay_seconds` (4–12 s by default) between unfollows. Never use X's internal API or copied cookies.
+5. After each confirmed unfollow:
+   ```bash
+   followscore queue done @bob --json
+   ```
+   (`queue done` also logs a `cut` decision unless `--no-decide` is passed.)
+6. If X rate-limits, shows an error toast, or presents a challenge, stop at once, tell the user, and record it:
+   ```bash
+   followscore queue rate-limit --detail "rate limit toast" --json
+   ```
+   Then back off for `rate_limit_backoff_minutes: 180` (3 hours).
+7. Repeat `queue next` in later rounds until `queue status --json` shows `pending: 0`. Use `queue remove` for any account the user decides to keep.
+
+Keep every round under `max_per_15m: 38` and `max_per_hour: 100`; the queue enforces both.

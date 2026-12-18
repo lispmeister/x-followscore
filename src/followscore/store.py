@@ -15,6 +15,8 @@ Tables
 ``judge_labels``    optional structured LLM-judge output
 ``scores``          per-run feature vectors, probabilities and buckets
 ``meta``            key/value metadata (schema version, live counts, runs)
+``unfollow_queue``  explicitly approved unfollows awaiting browser execution
+``unfollow_events`` log of executed unfollows and rate-limit / error events
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -157,6 +159,27 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+
+CREATE TABLE IF NOT EXISTS unfollow_queue (
+    user_id TEXT PRIMARY KEY,
+    handle TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    added_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    note TEXT,
+    approved_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_unfollow_queue_handle ON unfollow_queue(handle);
+
+CREATE TABLE IF NOT EXISTS unfollow_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    user_id TEXT,
+    handle TEXT,
+    occurred_at TEXT NOT NULL,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_unfollow_events_time ON unfollow_events(event_type, occurred_at);
 """
 
 PROFILE_FIELDS = (
@@ -671,6 +694,121 @@ class Store:
     def latest_run_id(self) -> str | None:
         return self.get_meta("latest_run_id")
 
+    # -- unfollow queue & rate-limit log ---------------------------------
+    def queue_find(self, key: str) -> dict[str, Any] | None:
+        """Find a queue row by user_id, by handle, or (for handles) by the
+        account's user_id resolved through ``accounts``."""
+        key = str(key).strip()
+        row = self.conn.execute(
+            "SELECT * FROM unfollow_queue WHERE user_id = ?", (key,)
+        ).fetchone()
+        if row is None and not key.isdigit():
+            row = self.conn.execute(
+                "SELECT * FROM unfollow_queue WHERE lower(handle) = lower(?) "
+                "ORDER BY updated_at DESC",
+                (key.lstrip("@"),),
+            ).fetchone()
+            if row is None:
+                acct = self.account_by_username(key)
+                if acct:
+                    row = self.conn.execute(
+                        "SELECT * FROM unfollow_queue WHERE user_id = ?", (acct["user_id"],)
+                    ).fetchone()
+        return dict(row) if row else None
+
+    def queue_add(
+        self,
+        user_id: str,
+        handle: str | None,
+        *,
+        note: str | None = None,
+        approved_by: str | None = None,
+        now: str | None = None,
+    ) -> str:
+        """Enqueue an approved account. Returns 'added', 'requeued' or 'already_pending'."""
+        now = now or utcnow()
+        handle = handle.lstrip("@").lower() if handle else None
+        existing = self.conn.execute(
+            "SELECT status FROM unfollow_queue WHERE user_id = ?", (str(user_id),)
+        ).fetchone()
+        if existing is None:
+            self.conn.execute(
+                "INSERT INTO unfollow_queue(user_id, handle, status, added_at, updated_at, "
+                "note, approved_by) VALUES(?, ?, 'pending', ?, ?, ?, ?)",
+                (str(user_id), handle, now, now, note, approved_by),
+            )
+            return "added"
+        if existing["status"] == "pending":
+            if note is not None or approved_by is not None:
+                self.conn.execute(
+                    "UPDATE unfollow_queue SET note = COALESCE(?, note), "
+                    "approved_by = COALESCE(?, approved_by), handle = COALESCE(?, handle), "
+                    "updated_at = ? WHERE user_id = ?",
+                    (note, approved_by, handle, now, str(user_id)),
+                )
+            return "already_pending"
+        self.conn.execute(
+            "UPDATE unfollow_queue SET status = 'pending', handle = COALESCE(?, handle), "
+            "added_at = ?, updated_at = ?, note = COALESCE(?, note), "
+            "approved_by = COALESCE(?, approved_by) WHERE user_id = ?",
+            (handle, now, now, note, approved_by, str(user_id)),
+        )
+        return "requeued"
+
+    def queue_list(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        if status is None or status == "all":
+            rows = self.conn.execute(
+                "SELECT * FROM unfollow_queue ORDER BY added_at, user_id"
+            )
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM unfollow_queue WHERE status = ? ORDER BY added_at, user_id",
+                (status,),
+            )
+        return [dict(r) for r in rows]
+
+    def queue_counts(self) -> dict[str, int]:
+        counts = {"pending": 0, "done": 0, "skipped": 0, "removed": 0}
+        for r in self.conn.execute(
+            "SELECT status, COUNT(*) AS n FROM unfollow_queue GROUP BY status"
+        ):
+            counts[r["status"]] = int(r["n"])
+        return counts
+
+    def queue_set_status(
+        self, user_id: str, status: str, *, note: str | None = None, now: str | None = None
+    ) -> None:
+        self.conn.execute(
+            "UPDATE unfollow_queue SET status = ?, updated_at = ?, note = COALESCE(?, note) "
+            "WHERE user_id = ?",
+            (status, now or utcnow(), note, str(user_id)),
+        )
+
+    def queue_add_event(
+        self,
+        event_type: str,
+        *,
+        user_id: str | None = None,
+        handle: str | None = None,
+        occurred_at: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO unfollow_events(event_type, user_id, handle, occurred_at, detail) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (event_type, user_id, handle, occurred_at or utcnow(), detail),
+        )
+
+    def queue_events(self, event_type: str | None = None) -> list[dict[str, Any]]:
+        if event_type is None:
+            rows = self.conn.execute("SELECT * FROM unfollow_events ORDER BY occurred_at, id")
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM unfollow_events WHERE event_type = ? ORDER BY occurred_at, id",
+                (event_type,),
+            )
+        return [dict(r) for r in rows]
+
     def commit(self) -> None:
         self.conn.commit()
 
@@ -688,6 +826,8 @@ class Store:
             "judge_labels",
             "scores",
             "meta",
+            "unfollow_queue",
+            "unfollow_events",
         ]
         return {
             t: int(self.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]) for t in tables

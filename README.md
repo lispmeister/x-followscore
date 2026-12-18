@@ -131,6 +131,70 @@ There are no explicit protection overrides. Legacy `never_touch` lists and rows 
 - **Model:** Standardized, recency-weighted L2 logistic regression with stratified cross-validation (`l2: 1.0`, `folds: 5`, `seed: 7`).
 - **Cold-start mode:** Below `min_labels_per_class: 10` keep/cut labels (or before `model.json` is trained), `followscore score` runs cleanly using post/bio heuristics, affinity tiers, and agent judge labels.
 
+## Safe Unfollow Execution & Rate-Limit Queue
+
+`followscore` stays **100% offline**: it never drives a browser, never calls X, and stores no X credentials or cookies. The `followscore queue` commands keep deterministic SQLite state (an approved unfollow queue plus a log of executed unfollows and rate-limit events) and do the rolling-window rate-limit math, so any agent (Grok Bot, Claude Code, Codex) or a human can drain an approved list safely across several paced rounds.
+
+### Queue commands
+
+```bash
+# 1. After the user approves a list, enqueue exactly those accounts (handles or user ids)
+followscore queue add @example_noise @example_dormant --note "approved batch" --json
+followscore queue add --from-file approved.txt --json      # txt (one per line) or CSV
+
+# 2. Check the budget before each round
+followscore queue status --json
+
+# 3. Get the accounts allowed right now (at most min(limit, allowed_now))
+followscore queue next --limit 30 --json
+
+# 4. After each confirmed unfollow in the browser, mark it done.
+#    By default this also logs a `cut` decision so the model learns from it.
+followscore queue done @example_noise --json
+followscore queue done @example_dormant --no-decide --json  # skip the cut decision
+
+# If X rate-limits, shows an error toast, or asks for a challenge: record it and stop
+followscore queue rate-limit --detail "rate limit toast" --json
+
+# Cancel pending items (for example accounts the user decided to keep)
+followscore queue remove @example_dormant --json
+
+# Inspect the queue
+followscore queue list --status pending --json    # pending | done | skipped | removed | all
+```
+
+- `queue status` reports `pending`, `done`, unfollows in the last 15 and 60 minutes, `allowed_now`, `backoff_active`, and `next_available_at` when throttled or backed off.
+- `queue next` returns up to `min(limit, allowed_now)` pending accounts, plus `allowed_now`, `wait_until` (when `allowed_now` is 0), and the recommended `min_delay_seconds` / `max_delay_seconds`.
+- Only enqueue accounts the user has explicitly approved. Enqueueing is not approval by itself.
+
+### Pacing defaults (`execution` in `policy.yaml`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_per_15m` | `max_per_15m: 38` | At most 38 unfollows in any rolling 15 minutes |
+| `max_per_hour` | `max_per_hour: 100` | At most 100 unfollows in any rolling 60 minutes (the pace target is at least 100 per hour, never more) |
+| `rate_limit_backoff_minutes` | `rate_limit_backoff_minutes: 180` | After `queue rate-limit`, `allowed_now` stays 0 for 3 hours |
+| `min_delay_seconds` | `min_delay_seconds: 4` | Lower bound of the randomized delay between unfollows |
+| `max_delay_seconds` | `max_delay_seconds: 12` | Upper bound of the randomized delay between unfollows |
+
+### Browser-only execution principles
+
+1. **Browser UI only.** Unfollow through the normal x.com web interface while signed in as the user. Never use X's internal API, undocumented endpoints, or copied session cookies or tokens.
+2. **Work from the Following list.** Unfollow directly from `x.com/<your-handle>/following` instead of loading each profile, which cuts page loads.
+3. **Look human.** Use randomized delays between `min_delay_seconds: 4` and `max_delay_seconds: 12`, vary round sizes and start times, and never run a perfectly regular pattern. Draining an agreed list is not time-sensitive.
+4. **Honor the log.** Before every round run `queue next`; never exceed `allowed_now`. After each confirmed unfollow run `queue done`.
+5. **Stop and back off on any limit.** If X rate-limits, shows an error or warning toast, or presents a challenge, stop immediately, run `followscore queue rate-limit`, tell the user, and wait until `next_available_at` (default `rate_limit_backoff_minutes: 180`, 3 hours).
+6. **Approval gate.** Never unfollow an account the user has not explicitly approved.
+
+## Setting Up & Authorizing Grok Bot
+
+How to let Grok Bot run the end-to-end workflow safely:
+
+1. **Read-only X access for post lookups and snapshots.** Use Grok Bot's built-in public X reads, or connect the X connector, so it can fetch following snapshots and recent posts for the post-first loop (`needs-posts` -> fetch recent posts -> `ingest --account-posts` -> `score`). Read access alone never changes who you follow.
+2. **One-time `x.com` sign-in in Grok Bot's persistent desktop browser.** When unfollows are approved, Grok Bot hands you its browser; you complete the x.com login and any 2FA once. The session persists, so afterwards Grok Bot can click **Unfollow** on `x.com/<your-handle>/following` as you. It never asks for, copies, or stores your password, cookies, or tokens.
+3. **Explicit approval gate.** Grok Bot proposes scored batches (with post-based reasons) and only runs `followscore queue add` and browser unfollows after you approve that specific list. You can remove accounts from the proposal or from the queue (`queue remove`) at any time.
+4. **Optional scheduled routines.** You can set up a recurring Grok Bot routine that drains remaining queued rounds after cooldowns (`queue next` -> browser unfollow -> `queue done`) or runs periodic rescores. Routines only ever drain accounts you already approved, and they follow the same pacing and backoff rules.
+
 ## Privacy
 
 This repository contains **only** generic code, synthetic tests, and example configs. Never commit personal handles, user IDs, snapshots, CSVs, or SQLite databases.

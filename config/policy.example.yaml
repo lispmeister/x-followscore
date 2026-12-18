@@ -46,6 +46,16 @@ buckets:
 # to Likely cut unless they have strong affinity (A2) or known_identity.
 protected_account_cut: true
 
+# Safe unfollow execution pacing for the offline `followscore queue` log.
+# followscore never performs unfollows itself; an agent draining an approved
+# queue in the browser checks these limits before every round.
+execution:
+  max_per_15m: 38                 # max unfollows in any rolling 15 minutes
+  max_per_hour: 100               # max unfollows in any rolling 60 minutes
+  rate_limit_backoff_minutes: 180 # cooldown after X rate-limits or errors (3 hours)
+  min_delay_seconds: 4            # randomized human-like delay between unfollows
+  max_delay_seconds: 12
+
 prominence:
   prominent_followers: 50000   # used only as a tiebreaker for on-pillar builders
 

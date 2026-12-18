@@ -75,6 +75,24 @@ The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) an
 - **Feed cost:** `high_volume_posts_per_day: 20`, `repost_heavy_ratio: 0.7`.
 - **Model:** `l2: 1.0`, `folds: 5`, `seed: 7`, `min_labels_per_class: 10` (below this, `score` runs cleanly in cold-start mode).
 
+## Safe Unfollow Execution & Queue Invariant
+
+`followscore` is offline only: no browser automation, no X API credentials, and no cookies live in this repository. The `followscore queue` commands hold the approved unfollow queue and the rate-limit log in SQLite. Execution defaults (`execution` in `policy.yaml`):
+
+- `max_per_15m: 38`: at most 38 unfollows in any rolling 15 minutes.
+- `max_per_hour: 100`: at most 100 unfollows in any rolling 60 minutes.
+- `rate_limit_backoff_minutes: 180`: after a recorded rate limit, nothing is allowed for 3 hours.
+- `min_delay_seconds: 4` and `max_delay_seconds: 12`: randomized delay between unfollows.
+
+Rules for any agent executing unfollows:
+
+1. **Never unfollow without explicit user approval** of the specific list. Only approved accounts go into `followscore queue add`.
+2. **Use `followscore queue`** for every approved batch: `queue add` -> `queue next` -> browser unfollow -> `queue done` (which logs the `unfollowed` event and, by default, a `cut` decision). Use `queue remove` for items the user withdraws.
+3. **Honor `allowed_now` and `wait_until`.** Never unfollow more accounts than `queue next` returns; when `allowed_now` is 0, wait until `wait_until` / `next_available_at`.
+4. **Browser UI only, from the Following list.** Unfollow on `x.com/<your-handle>/following` through the signed-in browser instead of loading each profile. Never use X's internal API, undocumented endpoints, or copied session cookies or tokens.
+5. **Look human.** Randomize delays between `min_delay_seconds: 4` and `max_delay_seconds: 12`, and vary round sizes and start times.
+6. **On any throttle or error, stop immediately** and run `followscore queue rate-limit --detail "<what X showed>"`, tell the user X blocked or rate-limited the work, and back off for `rate_limit_backoff_minutes: 180`.
+
 ## Verification Checklist
 
 Before committing or pushing:
