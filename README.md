@@ -15,6 +15,29 @@ Post-first, four-axis X following triage and scoring engine.
 
 For an agent-ready operational playbook, see [`SKILL.md`](SKILL.md). For contributor/agent rules and policy invariants, see [`AGENTS.md`](AGENTS.md).
 
+## Scoring criteria at a glance
+
+Every criterion that decides an account's bucket, in the order `score` applies them:
+
+1. **Protect: known identity.** An account explicitly flagged `known_identity` (someone you know personally) is **Protect**.
+2. **Protect: strong affinity (A2).** `strong_saves: 5` or more deduplicated Readwise saves, or any engagement in `strong_kinds: [like, repost, reply, quote, dm]`, is **Protect**.
+3. **Locked/private accounts are a strong signal to unfollow** (`protected_account_cut: true`, default on). An account whose X profile is protected (locked/private), whether it always was or switched later, goes to **Likely cut** with the reason `account is private/protected (locked account)`, unless rule 1 or 2 applies. A newer following snapshot that shows `protected: true` updates the stored profile and triggers this rule on the next `score`.
+4. **Judge Protect.** A judge `Protect` verdict with confidence >= `protect_confidence: 0.80` is **Protect**.
+5. **Judge cut.** A judge `Likely cut` verdict with confidence >= `judge_cut_confidence: 0.60`, made after reading recent posts, is **Likely cut**, whatever the model probability. A lower-confidence judge `Likely cut` never leaves the account in **Likely keep** (it becomes **Ask** at most).
+6. **Likely keep.** On-pillar builders/founders/analysts, post-verified on-pillar accounts in cold-start, model `P(keep) >= 0.60` (`likely_keep_prob: 0.60`), or a judge `Likely keep` verdict with confidence >= `judge_cut_confidence: 0.60`.
+7. **Likely cut.** A0 affinity with low probability (`P(keep) <= 0.40`, `likely_cut_prob: 0.40`, or cold-start): off-topic, off-pillar noise archetype, dormant off-pillar, or off-pillar low probability. A judge `Likely keep` verdict that disagrees is surfaced as **Ask**.
+8. **Ask.** Everything else.
+
+**What the model learns from posts.** Posts are scored by what they say, never by how many happen to be cached or where they were captured:
+
+- Post topic and off-topic signals are averaged per post, and post topic relevance is the share of cached posts that hit a pillar (`post_topic_rate`).
+- The model does **not** use cached post counts, whether posts are cached at all, the number of pillars hit across all posts, or feed cost (whose repost/reply share depends on the capture source). Fetching recent posts with `needs-posts` / `--account-posts` therefore cannot raise `P(keep)` just because more posts are now cached.
+- Other model inputs: topic pillars and off-topic flags (posts weighted `post_weight: 1.0`, bio `bio_weight: 0.25`), archetype, affinity tier, Readwise saves, engagement and save recency, followers, dormancy (`dormant_after_days: 365`), and missing bio.
+- Feed cost (`high_volume_posts_per_day: 20`, `repost_heavy_ratio: 0.7`, dormancy, off-topic flags) is still reported for review.
+- After upgrading, re-run `followscore train`: an older `model.json` has a different feature set, so `score` falls back to cold-start mode until you retrain.
+
+Past `keep` / `cut` decisions are training labels and judge few-shot examples only; they never override a bucket.
+
 ## Install
 
 ```bash
@@ -96,7 +119,7 @@ All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/polic
 |---|---|
 | **Protect** | Signal-driven only: strong affinity (**A2**), an explicitly flagged `known_identity` (offline contact), or a judge `Protect` verdict with `confidence >= 0.80` (`protect_confidence: 0.80`). There are **no** explicit `never_touch` / `kept` hard overrides. Never suggested for unfollow. |
 
-| **Likely keep** | On-pillar builder/founder/analyst (prominent `prominent_followers: 50000`, `A1`, post topic hit, or high model prob), post-verified on-pillar in cold-start, model `P(keep) >= 0.60` (`likely_keep_prob: 0.60`), or judge `Likely keep`. |
+| **Likely keep** | On-pillar builder/founder/analyst (prominent `prominent_followers: 50000`, `A1`, post topic hit, or high model prob), post-verified on-pillar in cold-start, model `P(keep) >= 0.60` (`likely_keep_prob: 0.60`), or judge `Likely keep` with confidence >= `judge_cut_confidence: 0.60`. Never when the judge suggests `Likely cut`. |
 | **Likely cut** | **A0** affinity with low probability (`P(keep) <= 0.40`, `likely_cut_prob: 0.40`, or cold-start): off-topic, noise archetype off-pillar, dormant off-pillar, or off-pillar low-prob. |
 | **Ask** | Everything uncertain; surfaced in batches of `ask_batch_size: 20` sorted closest to `P(keep) = 0.50`. |
 

@@ -12,11 +12,19 @@ Axes
    deduplicated canonical sources with tiered thresholds. Strong X engagements
    default to like, repost, reply, quote, and dm.
 4. **Feed cost** - posting volume, dormancy, post-derived repost/reply ratio,
-   and noise flags.
+   and noise flags (reported, but not a model input: see below).
 
 Label-leak guard: past keep/cut decisions NEVER mutate model input features
 such as affinity_a2. Decisions are strictly training labels and judge few-shot
 examples; they are never policy-layer overrides.
+
+Post-cache invariance: how many posts happen to be cached for an account, and
+from which capture source, is an artifact of data collection, not a property of
+the account. Model inputs therefore never include cached post counts or
+availability, post-derived topic and off-topic signals are averaged per post,
+post topic relevance is the share of posts that hit a pillar, and feed cost
+(whose repost/reply component depends on the capture source) is not a model
+input. Fetching more posts can change a score only through what the posts say.
 """
 
 from __future__ import annotations
@@ -90,6 +98,15 @@ def topic_scores(text: str, cfg: Config) -> dict[str, float]:
     return scores
 
 
+def mean_post_scores(post_texts: list[str], cfg: Config, scorer: Any) -> dict[str, float]:
+    """Average of a per-post scorer over the cached posts (0 when there are none)."""
+    groups = cfg.pillars if scorer is topic_scores else cfg.off_topic
+    if not post_texts:
+        return {g.name: 0.0 for g in groups}
+    per_post = [scorer(t, cfg) for t in post_texts]
+    return {g.name: sum(p[g.name] for p in per_post) / len(per_post) for g in groups}
+
+
 def off_topic_scores(text: str, cfg: Config) -> dict[str, float]:
     scores: dict[str, float] = {}
     for g in cfg.off_topic:
@@ -159,7 +176,9 @@ class AccountFeatures:
     repost_ratio: float | None = None
     reply_ratio: float | None = None
     repost_heavy: bool = False
+    post_topic_rate: float = 0.0
     recent_posts: list[str] = field(default_factory=list)
+    protected: bool = False
     decision: str | None = None
     never_touch: bool = False
     currently_followed: bool = True
@@ -210,6 +229,8 @@ class AccountFeatures:
             "repost_ratio": self.repost_ratio,
             "reply_ratio": self.reply_ratio,
             "repost_heavy": self.repost_heavy,
+            "post_topic_rate": round(self.post_topic_rate, 4),
+            "protected": self.protected,
             "recent_posts": self.recent_posts,
             "feed_cost": round(self.feed_cost(), 4),
             "decision": self.decision,
@@ -233,11 +254,8 @@ def model_feature_names(cfg: Config) -> list[str]:
         "weak_engagement",
         "log_followers",
         "dormant",
-        "feed_cost",
         "bio_missing",
-        "has_posts",
-        "log_cached_posts",
-        "post_topic_hits",
+        "post_topic_rate",
         "bio_topic_hits",
     ]
     return names
@@ -261,11 +279,8 @@ def model_vector(f: AccountFeatures, cfg: Config) -> list[float]:
         1.0 if kinds & weak_kinds else 0.0,
         math.log1p(max(f.followers, 0)) / math.log1p(10_000_000),
         1.0 if f.dormant else 0.0,
-        f.feed_cost(),
         1.0 if not (f.description or "").strip() else 0.0,
-        1.0 if f.cached_post_count > 0 else 0.0,
-        math.log1p(f.cached_post_count),
-        float(f.post_topic_hits),
+        float(f.post_topic_rate),
         float(f.bio_topic_hits),
     ]
     return vec
@@ -345,10 +360,13 @@ def build_features(
         bio_text = profile_text(acct)
         posts = posts_by_user.get(uid, [])
         post_texts = [p["text"] for p in posts if p.get("text")]
-        posts_joined = "\n".join(post_texts)
+        # Per-post averaging: scoring all posts joined together lets distinct keyword
+        # hits accumulate with the number of cached posts, so fetching more posts
+        # inflated topic signals. The mean per-post score depends on what the posts
+        # say, not on how many were cached.
 
         bio_pillars = topic_scores(bio_text, cfg)
-        post_pillars = topic_scores(posts_joined, cfg)
+        post_pillars = mean_post_scores(post_texts, cfg, topic_scores)
         pillars = {
             g.name: min(
                 g.weight, post_weight * post_pillars[g.name] + bio_weight * bio_pillars[g.name]
@@ -357,7 +375,7 @@ def build_features(
         }
 
         bio_off = off_topic_scores(bio_text, cfg)
-        post_off = off_topic_scores(posts_joined, cfg)
+        post_off = mean_post_scores(post_texts, cfg, off_topic_scores)
         off_topic = {
             g.name: min(g.weight, post_weight * post_off[g.name] + bio_weight * bio_off[g.name])
             for g in cfg.off_topic
@@ -365,6 +383,12 @@ def build_features(
 
         post_topic_hits = sum(1 for v in post_pillars.values() if v > 0)
         bio_topic_hits = sum(1 for v in bio_pillars.values() if v > 0)
+        post_topic_rate = (
+            sum(1 for t in post_texts if any(v > 0 for v in topic_scores(t, cfg).values()))
+            / len(post_texts)
+            if post_texts
+            else 0.0
+        )
         cached_post_count = len(post_texts)
         repost_ratio = (
             round(sum(1 for p in posts if p.get("is_repost")) / len(posts), 4) if posts else None
@@ -421,7 +445,9 @@ def build_features(
             repost_ratio=repost_ratio,
             reply_ratio=reply_ratio,
             repost_heavy=repost_heavy,
+            post_topic_rate=post_topic_rate,
             recent_posts=recent_posts,
+            protected=bool(acct.get("protected")),
             decision=dec.get("decision"),
             never_touch=bool(dec.get("never_touch")),
             known_identity=bool(dec.get("known_identity")),

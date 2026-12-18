@@ -254,11 +254,22 @@ class Store:
         else:
             merged: dict[str, Any] = {}
             newer = observed_at >= (existing["last_seen_at"] or "")
+            latest_following = self._latest_following_observation(uid)
             for f in PROFILE_FIELDS:
                 new, old = clean[f], existing[f]
                 if _blank(new):
                     merged[f] = old
                 elif _blank(old) or newer:
+                    merged[f] = new
+                elif (
+                    f == "protected"
+                    and source == "following"
+                    and (latest_following is None or observed_at >= latest_following)
+                ):
+                    # Locked/private state comes from following snapshots. Other
+                    # ingests (likes, bookmarks, --account-posts) stamp "now" as
+                    # their observation time, which can be later than a newer
+                    # snapshot's date; that must not hide a switch to protected.
                     merged[f] = new
                 else:
                     merged[f] = old
@@ -291,6 +302,14 @@ class Store:
             ),
         )
         return uid
+
+    def _latest_following_observation(self, user_id: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT MAX(observed_at) FROM account_history "
+            "WHERE user_id = ? AND source = 'following'",
+            (str(user_id),),
+        ).fetchone()
+        return row[0] if row and row[0] else None
 
     def get_account(self, user_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(

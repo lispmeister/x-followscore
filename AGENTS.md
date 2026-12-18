@@ -8,6 +8,21 @@ Instructions for AI coding agents and human contributors working on `x-followsco
 - Keep all real user data outside the repo under `FOLLOWSCORE_DATA_DIR` (and optional `FOLLOWSCORE_CONFIG_DIR`).
 - All tests must use invented synthetic fixtures only.
 
+## Scoring Criteria (stated up front)
+
+Every criterion that decides an account's bucket, in the order `score` applies them:
+
+1. **Protect: known identity.** An explicitly flagged `known_identity` is **Protect**.
+2. **Protect: strong affinity (A2).** `strong_saves: 5`+ deduplicated Readwise saves, or any `strong_kinds: [like, repost, reply, quote, dm]` engagement, is **Protect**.
+3. **Locked/private accounts are a strong signal to unfollow** (`protected_account_cut: true`, default on). A protected (locked/private) X account, whether already protected or switched later, goes to **Likely cut** with reason `account is private/protected (locked account)`, unless rule 1 or 2 applies. When a newer following snapshot shows `protected: true`, the stored profile updates and the next `score` applies the rule.
+4. **Judge Protect** with confidence >= `protect_confidence: 0.80` is **Protect**.
+5. **Judge cut.** A judge `Likely cut` with confidence >= `judge_cut_confidence: 0.60` (after reading recent posts) is **Likely cut** regardless of model probability. A lower-confidence judge cut never leaves the account in **Likely keep** (Ask at most).
+6. **Likely keep:** on-pillar builder/founder/analyst, post-verified on-pillar in cold-start, model `likely_keep_prob: 0.60`, or judge `Likely keep` with confidence >= `judge_cut_confidence: 0.60`.
+7. **Likely cut:** `A0` with `likely_cut_prob: 0.40` (or cold-start): off-topic, off-pillar noise archetype, dormant off-pillar, or off-pillar low probability; a disagreeing judge `Likely keep` becomes **Ask**.
+8. **Ask:** everything else.
+
+**Post-cache invariance (model inputs):** posts are scored by what they say, never by how many are cached or where they were captured. Post topic/off-topic signals are averaged per post and post relevance is the share of posts hitting a pillar (`post_topic_rate`). Cached post counts, post availability (`has_posts`), `post_topic_hits`, and `feed_cost` are **not** model inputs, so fetching posts via `needs-posts` / `--account-posts` cannot inflate `P(keep)`. After changing the feature set, re-run `followscore train`; a stale `model.json` makes `score` fall back to cold-start mode.
+
 ## Post-First Scoring Invariant (Required for Agents)
 
 Scoring works much better when it reads what an account actually posts than when it trusts the account bio. Bios are a **weak fallback** (`bio_weight: 0.25` vs `post_weight: 1.0`) and frequently misrepresent an account: they are often empty, jokey, or outdated, and a good-sounding bio can belong to an account that mostly posts noise. Conversely, a minimal bio can hide a high-signal account.
@@ -23,7 +38,7 @@ Rules for any agent operating `followscore`:
 
 The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) and are mirrored in `config/policy.example.yaml`, `src/followscore/examples/policy.example.yaml`, `README.md`, and this file.
 
-**Sync rule:** Whenever you change any policy rule, signal weight, affinity tier, recency half-life, or bucket threshold in `DEFAULT_POLICY`, you **must** update:
+**Sync rule:** Whenever you add or change any scoring criterion, policy rule, signal weight, affinity tier, recency half-life, or bucket threshold in `DEFAULT_POLICY`, you **must** update:
 1. `config/policy.example.yaml` and `src/followscore/examples/policy.example.yaml`
 2. `README.md`
 3. `AGENTS.md` (this file)
@@ -48,6 +63,8 @@ The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) an
 
 - **Protect:** signal-driven only: `A2` affinity, an explicitly flagged `known_identity` (offline contact), or a judge `Protect` verdict with confidence >= `protect_confidence: 0.80`. Never suggested for unfollow and never backfilled.
 - **No explicit overrides:** there are no `never_touch` or logged-`keep` hard overrides. Legacy `never_touch` rows/lists are ignored and `decide --never-touch` is deprecated. Logged `keep` / `cut` decisions are training labels and few-shot calibration examples only.
+- **Locked/private accounts:** `protected_account_cut: true` routes protected X accounts to **Likely cut** unless `A2` or `known_identity`.
+- **Judge verdicts:** judge `Likely cut` / `Likely keep` at confidence >= `judge_cut_confidence: 0.60` set the bucket; a judge cut is never overridden into **Likely keep** by the model.
 - **Likely keep:** On-pillar builder/founder/analyst (with `prominent_followers: 50000`, `A1`, post topic hit, or `P(keep) >= 0.60`), post-verified on-pillar in cold-start, model `likely_keep_prob: 0.60`, or judge `Likely keep`.
 - **Likely cut:** `A0` affinity with `likely_cut_prob: 0.40` (or cold-start): off-topic, off-pillar noise archetype, dormant off-pillar, or off-pillar low probability.
 - **Ask:** Uncertain accounts, reviewed in batches of `ask_batch_size: 20` ordered by uncertainty (`|P(keep) - 0.5|`).

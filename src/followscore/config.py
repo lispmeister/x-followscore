@@ -52,9 +52,13 @@ DEFAULT_POLICY: dict[str, Any] = {
         "likely_keep_prob": 0.60,
         "likely_cut_prob": 0.40,
         "protect_confidence": 0.80,
+        "judge_cut_confidence": 0.60,
         "ask_batch_size": 20,
     },
     "prominence": {"prominent_followers": 50000},
+    # Locked/private (protected) X accounts are a strong signal to unfollow:
+    # route them to Likely cut unless they have A2 affinity or known_identity.
+    "protected_account_cut": True,
     "target_following": None,
 }
 

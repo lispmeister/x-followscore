@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Post-cache bias:** fetching recent posts for uncertain accounts inflated
+  `P(keep)` and pushed former **Likely cut** accounts into **Likely keep**.
+  The model no longer uses cached post counts, post availability, the number
+  of pillars hit across all cached posts, or feed cost (whose repost/reply
+  share depends on the capture source). Post topic and off-topic signals are
+  averaged per post, and post relevance is the share of posts that hit a
+  pillar (`post_topic_rate`). Re-run `followscore train` after upgrading.
+- **Judge cuts ignored:** a confident judge `Likely cut` is now **Likely cut**
+  regardless of model probability, symmetric with judge `Likely keep`; a
+  lower-confidence judge cut never leaves an account in **Likely keep**.
+
+### Added
+
+- **Locked/private accounts:** protected X accounts are a strong signal to
+  unfollow and go to **Likely cut** with reason
+  `account is private/protected (locked account)`, unless they have strong
+  affinity (A2) or `known_identity` (`protected_account_cut: true`). A newer
+  following snapshot that shows an account switched to protected updates the
+  stored profile even if another ingest stamped a later observation time.
+- `README.md` and `AGENTS.md` list every scoring criterion up front, in the
+  order `score` applies them.
+
 ### Documentation
 
 - `AGENTS.md` and `README.md` now put post-first scoring up front: bios are a

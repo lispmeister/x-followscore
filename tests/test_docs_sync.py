@@ -52,3 +52,24 @@ def test_readme_and_agents_md_document_default_policy_values() -> None:
         text = (ROOT / doc_name).read_text(encoding="utf-8")
         missing = [tok for tok in expected_tokens if tok not in text]
         assert not missing, f"{doc_name} is missing synced policy values: {missing}"
+
+
+def test_scoring_criteria_documented_up_front_in_readme_and_agents() -> None:
+    bkt = DEFAULT_POLICY["buckets"]
+    tokens = [
+        f"protected_account_cut: {str(DEFAULT_POLICY['protected_account_cut']).lower()}",
+        f"judge_cut_confidence: {bkt['judge_cut_confidence']:.2f}",
+        "account is private/protected",
+        "post_topic_rate",
+        "strong signal to unfollow",
+    ]
+    for doc_name, heading in (
+        ("README.md", "## Scoring criteria at a glance"),
+        ("AGENTS.md", "## Scoring Criteria (stated up front)"),
+    ):
+        text = (ROOT / doc_name).read_text(encoding="utf-8")
+        assert heading in text, f"{doc_name} lacks the up-front scoring criteria section"
+        # up front: before the detailed policy sections
+        assert text.index(heading) < len(text) // 2, f"{doc_name}: criteria section is not up front"
+        missing = [t for t in tokens if t not in text]
+        assert not missing, f"{doc_name} is missing scoring criteria: {missing}"

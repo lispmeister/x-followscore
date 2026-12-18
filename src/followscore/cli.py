@@ -633,6 +633,7 @@ def cmd_next_batch(args: argparse.Namespace) -> int:
                 "readwise_saves": f.get("readwise_saves", 0),
                 "cached_posts": f.get("cached_post_count", 0),
                 "top_pillars": top,
+                "protected": bool(f.get("protected", False)),
                 "reason": s["reason"],
                 "recent_posts": (f.get("recent_posts") or [])[:2],
             }

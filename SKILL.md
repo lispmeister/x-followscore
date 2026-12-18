@@ -13,7 +13,9 @@ Use this playbook in **Grok Bot**, **Claude**, or **ChatGPT** to help a user tri
 2. **Posts beat bios:** Treat account bios as a weak prior. Judge accounts primarily from what they actually post and whether the user liked, reposted, replied to, quoted, or DM'd them.
 3. **Pull recent posts when in doubt:** Whenever an uncertain account has few or no cached posts, fetch its recent posts via your X connector and ingest them before asking the user.
 4. **No explicit protection overrides:** there are no `never_touch` or logged-`keep` hard overrides. **Protect** comes only from strong engagement (**A2**: liked, reposted, replied to, quoted, DM'd, or many deduplicated Readwise saves), an explicitly flagged `known_identity` (someone the user knows offline), or a high-confidence judge `Protect` verdict. Logged keeps and cuts are training labels and few-shot calibration examples only.
-5. **Keep private data outside the repo:** Set `FOLLOWSCORE_DATA_DIR` to a private directory; never write user data into the `x-followscore` repo.
+5. **Locked/private accounts:** a protected (locked/private) X account is a strong signal to unfollow and is placed in **Likely cut** unless it has strong affinity (A2) or is a known identity.
+6. **Fetching posts does not raise a score by itself:** posts are scored by what they say (per-post topic averages and the share of on-pillar posts), not by how many are cached. A confident judge `Likely cut` after reading recent posts lands in **Likely cut**.
+7. **Keep private data outside the repo:** Set `FOLLOWSCORE_DATA_DIR` to a private directory; never write user data into the `x-followscore` repo.
 
 ## Step 1: Onboard & Configure
 

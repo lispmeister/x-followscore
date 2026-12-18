@@ -39,7 +39,12 @@ buckets:
   likely_keep_prob: 0.60
   likely_cut_prob: 0.40
   protect_confidence: 0.80  # judge Protect verdicts at/above this confidence -> Protect
+  judge_cut_confidence: 0.60  # judge Likely cut / Likely keep verdicts at/above this confidence set the bucket
   ask_batch_size: 20        # most uncertain accounts surfaced per review
+
+# Locked/private (protected) X accounts are a strong signal to unfollow: route them
+# to Likely cut unless they have strong affinity (A2) or known_identity.
+protected_account_cut: true
 
 prominence:
   prominent_followers: 50000   # used only as a tiebreaker for on-pillar builders

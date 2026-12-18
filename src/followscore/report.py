@@ -22,6 +22,7 @@ CSV_COLUMNS = [
     "top_pillars",
     "followers",
     "feed_cost",
+    "protected",
     "reason",
 ]
 
@@ -43,6 +44,7 @@ def _row(score: dict[str, Any]) -> dict[str, Any]:
         "top_pillars": " ".join(top),
         "followers": f.get("followers", 0),
         "feed_cost": f.get("feed_cost", ""),
+        "protected": bool(f.get("protected", False)),
         "reason": score["reason"],
     }
 

@@ -8,6 +8,22 @@ are ignored.
 
 Buckets: Protect, Likely keep, Ask, Likely cut.
 
+Order of rules:
+1. known_identity -> Protect; strong affinity (A2) -> Protect.
+2. Locked/private X account (``protected``) -> Likely cut, unless step 1 applies
+   (policy ``protected_account_cut``, on by default).
+3. High-confidence judge Protect -> Protect.
+4. Judge Likely cut at/above ``judge_cut_confidence`` -> Likely cut. A
+   lower-confidence judge Likely cut never ends up in Likely keep (Ask at most).
+5. Model / heuristic Likely keep rules.
+6. Judge Likely keep -> Likely keep. A judge verdict below ``judge_cut_confidence``
+   that disagrees with a Likely cut rule moves the account to Ask.
+7. Likely cut rules.
+8. Ask.
+
+Judge verdicts read the account's recent posts, so a confident judge verdict is
+not overridden by the model's probability in either direction.
+
 The live following count comes from the latest snapshot (or a freshly recorded
 live count), never from a stale side file, so cut backfill cannot be triggered
 by an outdated number.
@@ -96,10 +112,23 @@ def classify(
             f.user_id, PROTECT, "strong affinity: " + (", ".join(why) or "A2"), keep_prob
         )
 
-    # 2. Judge suggestion (optional). A high-confidence Protect verdict protects;
-    #    otherwise the judge is supporting evidence only.
+    # 2. Locked/private (protected) X account: strong signal to unfollow, unless
+    #    the user has strong personal affinity or knows the person.
+    if f.protected and bool(cfg.policy_get("protected_account_cut", default=True)):
+        return Verdict(
+            f.user_id,
+            LIKELY_CUT,
+            "account is private/protected (locked account)",
+            keep_prob,
+            ["protected"],
+        )
+
+    # 3. Judge suggestion (optional). A high-confidence Protect verdict protects.
     judge_bucket = (judge or {}).get("suggested_bucket")
-    if judge_bucket == PROTECT and _judge_confidence(judge) >= float(
+    judge_conf = _judge_confidence(judge)
+    cut_conf = float(cfg.policy_get("buckets", "judge_cut_confidence", default=0.60))
+    judge_reason = str((judge or {}).get("reason") or "")
+    if judge_bucket == PROTECT and judge_conf >= float(
         cfg.policy_get("buckets", "protect_confidence")
     ):
         return Verdict(
@@ -111,7 +140,56 @@ def classify(
             keep_prob,
         )
 
-    # 3. Likely keep: on-pillar builders, post-verified on-pillar, or high model prob.
+    # 4. Confident judge cut, decided after reading the account's recent posts.
+    if judge_bucket == LIKELY_CUT and judge_conf >= cut_conf:
+        return Verdict(
+            f.user_id,
+            LIKELY_CUT,
+            "judge: " + (judge_reason or "likely cut"),
+            keep_prob,
+        )
+
+    verdict = _decide(
+        f,
+        cfg,
+        keep_prob,
+        judge_bucket,
+        judge_conf,
+        cut_conf,
+        judge_reason,
+        on_pillar,
+        off_topic,
+        keep_thr,
+        cut_thr,
+        prominent,
+    )
+    # A low-confidence judge cut must never leave the account in Likely keep.
+    if verdict.bucket == LIKELY_KEEP and judge_bucket == LIKELY_CUT:
+        return Verdict(
+            f.user_id,
+            ASK,
+            "judge suggests cut (low confidence); confirm"
+            + (f": {judge_reason}" if judge_reason else ""),
+            keep_prob,
+        )
+    return verdict
+
+
+def _decide(
+    f: AccountFeatures,
+    cfg: Config,
+    keep_prob: float | None,
+    judge_bucket: str | None,
+    judge_conf: float,
+    cut_conf: float,
+    judge_reason: str,
+    on_pillar: bool,
+    off_topic: bool,
+    keep_thr: float,
+    cut_thr: float,
+    prominent: int,
+) -> Verdict:
+    # 5. Likely keep: on-pillar builders, post-verified on-pillar, or high model prob.
     if (
         on_pillar
         and f.archetype in BUILDER_ARCHETYPES
@@ -142,14 +220,38 @@ def classify(
         )
     if keep_prob is not None and keep_prob >= keep_thr and not off_topic:
         return Verdict(f.user_id, LIKELY_KEEP, f"model keep probability {keep_prob:.2f}", keep_prob)
-    if judge_bucket == LIKELY_KEEP and (keep_prob is None or keep_prob >= cut_thr):
+    if judge_bucket == LIKELY_KEEP and judge_conf >= cut_conf:
         return Verdict(
-            f.user_id, LIKELY_KEEP, "judge: " + str(judge.get("reason") or "likely keep"), keep_prob
+            f.user_id, LIKELY_KEEP, "judge: " + (judge_reason or "likely keep"), keep_prob
         )
     if judge_bucket == PROTECT:
         return Verdict(f.user_id, ASK, "judge suggests protect; confirm", keep_prob)
 
-    # 4. Likely cut: off-pillar with no affinity, promo/noise archetypes, dormant.
+    verdict = _likely_cut_or_ask(
+        f, cfg, keep_prob, judge_bucket, on_pillar, off_topic, cut_thr, judge_reason
+    )
+    # A judge keep verdict that disagrees with a Likely cut rule is surfaced as Ask.
+    if verdict.bucket == LIKELY_CUT and judge_bucket in {LIKELY_KEEP, PROTECT}:
+        return Verdict(
+            f.user_id,
+            ASK,
+            "judge suggests keep; confirm" + (f": {judge_reason}" if judge_reason else ""),
+            keep_prob,
+        )
+    return verdict
+
+
+def _likely_cut_or_ask(
+    f: AccountFeatures,
+    cfg: Config,
+    keep_prob: float | None,
+    judge_bucket: str | None,
+    on_pillar: bool,
+    off_topic: bool,
+    cut_thr: float,
+    judge_reason: str,
+) -> Verdict:
+    # Likely cut: off-pillar with no affinity, promo/noise archetypes, dormant.
     no_affinity = f.affinity == "A0"
     low_prob = keep_prob is None or keep_prob <= cut_thr
     if no_affinity and low_prob and judge_bucket not in {LIKELY_KEEP, PROTECT}:
@@ -177,7 +279,7 @@ def classify(
             return Verdict(
                 f.user_id,
                 LIKELY_CUT,
-                "judge: " + str(judge.get("reason") or "likely cut"),
+                "judge: " + (judge_reason or "likely cut"),
                 keep_prob,
             )
 
