@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: pytest -v
+      - name: Privacy guard (no data files tracked)
+        run: |
+          if git ls-files | grep -Ei '\.(db|sqlite3?|jsonl|csv|tsv|parquet|env)$'; then
+            echo "Data files must not be committed"; exit 1
+          fi
