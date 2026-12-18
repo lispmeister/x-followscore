@@ -7,29 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- README badges for project status, CI, version, license, and Python version.
-- This changelog and a `Changelog` badge in the README.
-
-### Changed
-
-- **Protect is now signal-driven only.** Explicit `never_touch` and logged-`kept`
-  protection overrides were removed. An account is protected only by strong
-  affinity (**A2**), an explicitly flagged `known_identity`, or a judge `Protect`
-  verdict with confidence at or above the new `protect_confidence` threshold
-  (`0.80`).
-- Logged `keep` / `cut` decisions are used only as model training labels and
-  few-shot calibration examples for the judge; they never force a bucket.
-
-### Deprecated
-
-- Legacy `never_touch` lists, rows, and the `decide --never-touch` /
-  `ingest --never-touch` flags are ignored and reported as ignored.
-
 ## [0.2.0] - 2026-12-18
 
-v9.1: post-first scoring, agent-friendly CLI, and policy documentation sync.
+v9.1: post-first scoring, signal-driven protection, agent-friendly CLI, CI, and policy documentation sync.
 
 ### Added
 
@@ -52,10 +32,25 @@ v9.1: post-first scoring, agent-friendly CLI, and policy documentation sync.
   (agent playbook).
 - Documentation sync tests that keep `README.md`, `AGENTS.md`, and the example
   policy files aligned with `DEFAULT_POLICY`.
+- GitHub Actions CI workflow (`ruff`, `pytest` on Python 3.11–3.13, and a
+  privacy guard checking for tracked data files).
+- README badges (project status, CI, version, changelog, license, Python
+  version) and this `CHANGELOG.md`.
 
 ### Changed
 
+- **Protect is now signal-driven only.** Explicit `never_touch` and logged-`kept`
+  protection overrides were removed. An account is protected only by strong
+  affinity (**A2**), an explicitly flagged `known_identity`, or a judge `Protect`
+  verdict with confidence at or above `protect_confidence` (`0.80`).
+- Logged `keep` / `cut` decisions are used only as model training labels and
+  few-shot calibration examples for the judge; they never force a bucket.
 - Package version set to `0.2.0`.
+
+### Deprecated
+
+- Legacy `never_touch` lists, rows, and the `decide --never-touch` /
+  `ingest --never-touch` flags are ignored and reported as ignored.
 
 ### Fixed
 
