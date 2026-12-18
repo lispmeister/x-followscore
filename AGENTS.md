@@ -93,9 +93,16 @@ Rules for any agent executing unfollows:
 5. **Look human.** Randomize delays between `min_delay_seconds: 4` and `max_delay_seconds: 12`, and vary round sizes and start times.
 6. **On any throttle or error, stop immediately** and run `followscore queue rate-limit --detail "<what X showed>"`, tell the user X blocked or rate-limited the work, and back off for `rate_limit_backoff_minutes: 180`.
 
+## Environment & Tooling (uv)
+
+- Use [`uv`](https://docs.astral.sh/uv/) and the project's isolated `.venv` to install and run `x-followscore`: `uv sync --extra dev`, then `uv run followscore ...`, `uv run pytest -v`, `uv run ruff check .`.
+- `uv.lock` is committed. Keep it in sync: after changing dependencies in `pyproject.toml`, run `uv lock` and commit the updated `uv.lock`. CI installs with `uv sync --frozen --extra dev`.
+- Dev tools (`pytest`, `ruff`) live in `[project.optional-dependencies] dev`, so the fallback `python -m venv .venv && pip install -e ".[dev]"` keeps working.
+- Never commit `.venv/`.
+
 ## Verification Checklist
 
 Before committing or pushing:
-1. `pytest -v` (all tests including `test_docs_sync.py` and label-leak / `U+2028` regressions pass).
-2. `ruff check .` (zero warnings/errors).
+1. `uv run pytest -v` (all tests including `test_docs_sync.py` and label-leak / `U+2028` regressions pass).
+2. `uv run ruff check .` (zero warnings/errors).
 3. Verify `git status` contains zero private files or personal data.

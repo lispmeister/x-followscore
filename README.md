@@ -40,15 +40,41 @@ Past `keep` / `cut` decisions are training labels and judge few-shot examples on
 
 ## Install
 
+Requires Python 3.11+; runtime dependencies are only `numpy` and `pyyaml`. The recommended install and deployment path uses [`uv`](https://docs.astral.sh/uv/), which creates an isolated `.venv` and installs the exact dependency versions pinned in the committed `uv.lock` (and downloads a suitable Python if the host lacks one).
+
 ```bash
-pip install -e ".[dev]"
+git clone https://github.com/lispmeister/x-followscore.git
+cd x-followscore
+uv sync                      # creates .venv with the locked runtime dependencies
+uv run followscore --version
 ```
 
-Python 3.11+ with only `numpy` and `pyyaml` at runtime.
+Run commands with `uv run followscore ...` so they always use the isolated `.venv`, or activate it (`source .venv/bin/activate`) and call `followscore` directly. For development (tests and linting), add the `dev` extra:
+
+```bash
+uv sync --extra dev          # adds pytest and ruff from uv.lock
+uv run ruff check .
+uv run pytest -v
+```
+
+To put the `followscore` command on your `PATH` in its own isolated tool environment:
+
+```bash
+uv tool install .                                         # from a checkout
+uv tool install git+https://github.com/lispmeister/x-followscore   # without cloning
+```
+
+Fallback without `uv` (standard `venv` + `pip`):
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e .             # add ".[dev]" for pytest and ruff
+```
 
 ## Quick start (one environment variable)
 
-Keep all private data and private config **outside** the repository:
+Keep all private data and private config **outside** the repository. The commands below assume `followscore` is on your `PATH` (activated `.venv` or `uv tool install`); otherwise prefix each one with `uv run` (e.g. `uv run followscore init`).
 
 ```bash
 export FOLLOWSCORE_DATA_DIR=~/followscore-data
@@ -190,6 +216,7 @@ followscore queue list --status pending --json    # pending | done | skipped | r
 
 How to let Grok Bot run the end-to-end workflow safely:
 
+**Install with `uv` first.** Grok Bot clones the repo on its computer and runs `uv sync` there, then invokes the CLI as `uv run followscore ...` from the checkout, so it uses the isolated `.venv` pinned by `uv.lock`. `uv` can be installed with `curl -LsSf https://astral.sh/uv/install.sh | sh` if missing.
 1. **Read-only X access for post lookups and snapshots.** Use Grok Bot's built-in public X reads, or connect the X connector, so it can fetch following snapshots and recent posts for the post-first loop (`needs-posts` -> fetch recent posts -> `ingest --account-posts` -> `score`). Read access alone never changes who you follow.
 2. **One-time `x.com` sign-in in Grok Bot's persistent desktop browser.** When unfollows are approved, Grok Bot hands you its browser; you complete the x.com login and any 2FA once. The session persists, so afterwards Grok Bot can click **Unfollow** on `x.com/<your-handle>/following` as you. It never asks for, copies, or stores your password, cookies, or tokens.
 3. **Explicit approval gate.** Grok Bot proposes scored batches (with post-based reasons) and only runs `followscore queue add` and browser unfollows after you approve that specific list. You can remove accounts from the proposal or from the queue (`queue remove`) at any time.

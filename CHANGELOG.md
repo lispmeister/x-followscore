@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Deployment and CI use `uv`:** committed `uv.lock`; `README.md`, `AGENTS.md`,
+  and `SKILL.md` now make `uv sync` + `uv run followscore ...` (isolated `.venv`,
+  pinned versions) the primary install path, with `uv tool install` as the
+  one-command CLI option and `python -m venv` + `pip` kept as a fallback.
+  GitHub Actions CI installs with `astral-sh/setup-uv` and
+  `uv sync --frozen --extra dev`. Dev extras stay in
+  `[project.optional-dependencies] dev`, so `pip install -e ".[dev]"` still works.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

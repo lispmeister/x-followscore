@@ -19,6 +19,12 @@ Use this playbook in **Grok Bot**, **Claude**, or **ChatGPT** to help a user tri
 
 ## Step 1: Onboard & Configure
 
+Install with `uv` into an isolated `.venv` (from a checkout of the repo):
+```bash
+uv sync                 # or install the CLI with: uv tool install .
+uv run followscore --version
+```
+If you installed into `.venv` without activating it, prefix every `followscore` command below with `uv run` (e.g. `uv run followscore init --json`).
 1. Set one environment variable and initialize:
    ```bash
    export FOLLOWSCORE_DATA_DIR=~/followscore-private

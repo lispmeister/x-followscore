@@ -12,12 +12,12 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
-      - run: ruff check .
-      - run: pytest -v
+      - run: uv sync --frozen --extra dev
+      - run: uv run ruff check .
+      - run: uv run pytest -v
       - name: Privacy guard (no data files tracked)
         run: |
           if git ls-files | grep -Ei '\.(db|sqlite3?|jsonl|csv|tsv|parquet|env)$'; then
