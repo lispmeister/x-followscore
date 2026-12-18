@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- `AGENTS.md` and `README.md` now put post-first scoring up front: bios are a
+  weak fallback, and the `needs-posts` -> fetch recent posts ->
+  `ingest --account-posts` -> `score` loop runs before judging or cutting
+  uncertain accounts.
+
 ## [0.2.0] - 2026-12-18
 
 v9.1: post-first scoring, signal-driven protection, agent-friendly CLI, CI, and policy documentation sync.

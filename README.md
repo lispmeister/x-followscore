@@ -11,6 +11,8 @@ Post-first, four-axis X following triage and scoring engine.
 
 `followscore` is an offline Python CLI and library built for humans and AI agents (Grok Bot, Claude, ChatGPT). It ingests exported X and Readwise snapshots into a single local SQLite store, scores accounts primarily from what they actually post and how you engage with them, and outputs structured triage batches (**Protect**, **Likely keep**, **Ask**, **Likely cut**). It never calls external APIs or modifies who you follow.
 
+**Why post-first?** Account bios are noisy, stale, or minimal: they are often empty, jokey, or outdated, and a promising bio can belong to an account that mostly posts noise. Reading an account's recent posts instead dramatically improves scoring accuracy and prevents false cuts on low-bio, high-signal accounts. `followscore` therefore weights post evidence four times as heavily as bio evidence (`post_weight: 1.0` vs `bio_weight: 0.25`), and the workflow below pulls recent posts for uncertain accounts before they are judged.
+
 For an agent-ready operational playbook, see [`SKILL.md`](SKILL.md). For contributor/agent rules and policy invariants, see [`AGENTS.md`](AGENTS.md).
 
 ## Install
@@ -49,15 +51,23 @@ followscore doctor --json
 # 3. Train (once you have enough keep/cut labels) and score (works day-one in cold-start mode)
 followscore train --json
 followscore score --json
-followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 
-# 4. Pull recent posts when in doubt, judge in-session, triage, and log decisions
+# 4. Post-first loop: find uncertain / Likely cut accounts that lack post evidence,
+#    fetch their recent posts (e.g. via your agent's X connector), ingest, and re-score.
+#    Repeat until needs-posts has nothing left. Don't judge or cut from bios alone.
 followscore needs-posts --limit 30 --json
+followscore ingest --account-posts "$FOLLOWSCORE_DATA_DIR/raw/account_posts.json"
+followscore score --json
+
+# 5. Judge in-session (the judge sees recent posts), triage, log decisions, and report
 followscore judge-export --bucket Ask --limit 30 --format prompt
 followscore judge-import judge_output.json --json
 followscore next-batch --limit 20 --json
 followscore decide --keep @example_builder --cut @example_noise --known @example_friend
+followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 ```
+
+**The post-first loop:** `needs-posts` -> fetch recent posts -> `ingest --account-posts` -> `score`. Run it before judging or recommending cuts on any borderline, **Ask**, or **Likely cut** account that has little or no cached post history. A score based on the bio alone is only a provisional guess.
 
 ## Scoring Policy & Default Weights
 
@@ -66,9 +76,9 @@ All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/polic
 ### 1. Signal Hierarchy (Post-First)
 
 - **Authored / observed posts are the primary content signal** (`post_weight: 1.0`): topic pillars and off-topic flags are scored from an account's cached posts in `account_posts` (automatically captured from likes, bookmarks, referenced posts, and `--account-posts` timelines).
-- **Account bios are a weak fallback/prior** (`bio_weight: 0.25`): bios are often cryptic, ironic, or outdated, so bio-only matches carry one-quarter the weight of post evidence.
+- **Account bios are a weak fallback/prior** (`bio_weight: 0.25`): bios are often cryptic, ironic, outdated, or empty, and sometimes describe an account that posts mostly off-topic noise, so bio-only matches carry one-quarter the weight of post evidence. Never treat a bio-only score as final for borderline, **Ask**, or **Likely cut** accounts.
 - **Direct engagement is a strong personal signal**: any post from an account that you **liked, reposted, replied to, quoted, or exchanged DMs with** (`strong_kinds: [like, repost, reply, quote, dm]`) places the account in strong affinity (**A2**).
-- **On-demand post lookup**: when an account lands in **Ask** or **Likely cut** with fewer than 3 cached posts, run `followscore needs-posts` so your agent can fetch recent posts via its X connector and re-ingest them before deciding.
+- **Post lookup before deciding**: when an account lands in **Ask** or **Likely cut** with fewer than 3 cached posts, run `followscore needs-posts`, fetch its recent posts (e.g. via your agent's X connector), re-ingest them with `ingest --account-posts`, and re-score before judging or deciding. Make sure the judge sees those recent posts rather than the bio alone.
 - **Zero label leakage**: past `keep` / `cut` decisions are strictly training labels and few-shot calibration examples for the judge—they never mutate model input features such as `affinity_a2`, and they never force a bucket.
 
 ### 2. Four Axes & Affinity Tiers

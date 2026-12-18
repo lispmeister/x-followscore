@@ -8,6 +8,17 @@ Instructions for AI coding agents and human contributors working on `x-followsco
 - Keep all real user data outside the repo under `FOLLOWSCORE_DATA_DIR` (and optional `FOLLOWSCORE_CONFIG_DIR`).
 - All tests must use invented synthetic fixtures only.
 
+## Post-First Scoring Invariant (Required for Agents)
+
+Scoring works much better when it reads what an account actually posts than when it trusts the account bio. Bios are a **weak fallback** (`bio_weight: 0.25` vs `post_weight: 1.0`) and frequently misrepresent an account: they are often empty, jokey, or outdated, and a good-sounding bio can belong to an account that mostly posts noise. Conversely, a minimal bio can hide a high-signal account.
+
+Rules for any agent operating `followscore`:
+
+1. **Never trust a bio-only score** for borderline accounts, or for any account in **Ask** or **Likely cut**. Treat such a score as provisional.
+2. **Fill in post history before judging or recommending cuts.** After `score`, run `followscore needs-posts` (defaults: **Ask** and **Likely cut** accounts with fewer than 3 cached posts). Fetch recent authored posts for the returned accounts (e.g. 5–10 latest posts each), ingest them with `followscore ingest --account-posts <file>`, then re-run `followscore score`. Repeat until `needs-posts` returns nothing relevant or the posts cannot be retrieved.
+3. **The judge must see recent posts, not bios alone.** Before running `followscore judge-export` / in-session judging on uncertain or cut-candidate accounts, make sure their recent posts have been ingested. In judging, base topic and archetype calls on `recent_posts`; use the bio only as a weak hint.
+4. **Do not recommend or log a cut** for an account whose bucket rests on bio evidence alone while its recent posts are still missing. If posts genuinely cannot be fetched, flag the account as unresolved instead of cutting it.
+
 ## Scoring Policy & Default Weights (Source of Truth)
 
 The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) and are mirrored in `config/policy.example.yaml`, `src/followscore/examples/policy.example.yaml`, `README.md`, and this file.
@@ -22,9 +33,9 @@ The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) an
 ### Signal Hierarchy
 
 - **Posts are primary (`post_weight: 1.0`):** Topic pillars and off-topic flags are scored primarily from cached posts in `account_posts` (captured from likes, bookmarks, referenced posts, and `--account-posts`).
-- **Bios are a weak prior (`bio_weight: 0.25`):** Account bios are treated as a down-weighted fallback only.
+- **Bios are a weak prior (`bio_weight: 0.25`):** Account bios are treated as a down-weighted fallback only. They are often empty, jokey, or outdated, so never rely on them alone for borderline, `Ask`, or `Likely cut` accounts (see the post-first invariant above).
 - **Strong personal signal (`strong_kinds: [like, repost, reply, quote, dm]`):** Any post from an account that the user liked, reposted, replied to, quoted, or exchanged DMs with maps to strong affinity (**A2**).
-- **On-demand post lookup:** Use `followscore needs-posts` to identify uncertain (`Ask` / `Likely cut`) accounts with fewer than 3 cached posts so the host agent can pull recent post history before categorizing.
+- **Required post lookup:** Run `followscore needs-posts` to identify uncertain (`Ask` / `Likely cut`) accounts with fewer than 3 cached posts, pull their recent post history, and ingest it with `followscore ingest --account-posts` before categorizing, judging, or recommending cuts. The required loop is: `needs-posts` -> fetch recent posts -> `ingest --account-posts` -> `score`.
 - **Label-leak guard:** Past `keep` / `cut` decisions must NEVER mutate model input features (such as `affinity_a2`). Decisions belong strictly to training labels and judge few-shot calibration examples; they are never bucket overrides.
 
 ### Affinity Tiers
