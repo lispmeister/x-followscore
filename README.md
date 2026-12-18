@@ -2,7 +2,7 @@
 
 [![Project status: beta](https://img.shields.io/badge/project%20status-beta-yellow.svg)](https://github.com/lispmeister/x-followscore)
 [![CI](https://github.com/lispmeister/x-followscore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lispmeister/x-followscore/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange)](CHANGELOG.md)

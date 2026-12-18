@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
 ### Added
 
 - **Offline unfollow queue & rate-limit log:** `followscore queue add`
@@ -20,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_delay_seconds: 12`.
 - Documentation sync tests also check the `execution` defaults in
   `README.md` and `AGENTS.md`.
+- **Locked/private accounts:** protected X accounts are a strong signal to
+  unfollow and go to **Likely cut** with reason
+  `account is private/protected (locked account)`, unless they have strong
+  affinity (A2) or `known_identity` (`protected_account_cut: true`). A newer
+  following snapshot that shows an account switched to protected updates the
+  stored profile even if another ingest stamped a later observation time.
+- `README.md` and `AGENTS.md` list every scoring criterion up front, in the
+  order `score` applies them.
 
 ### Documentation
 
@@ -30,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AGENTS.md`: new "Safe Unfollow Execution & Queue Invariant" section.
 - `SKILL.md`: queue drain workflow (`queue add` -> `queue next` -> browser
   unfollow -> `queue done` / `queue rate-limit`).
+- `AGENTS.md` and `README.md` now put post-first scoring up front: bios are a
+  weak fallback, and the `needs-posts` -> fetch recent posts ->
+  `ingest --account-posts` -> `score` loop runs before judging or cutting
+  uncertain accounts.
 
 ### Fixed
 
@@ -43,24 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Judge cuts ignored:** a confident judge `Likely cut` is now **Likely cut**
   regardless of model probability, symmetric with judge `Likely keep`; a
   lower-confidence judge cut never leaves an account in **Likely keep**.
-
-### Added
-
-- **Locked/private accounts:** protected X accounts are a strong signal to
-  unfollow and go to **Likely cut** with reason
-  `account is private/protected (locked account)`, unless they have strong
-  affinity (A2) or `known_identity` (`protected_account_cut: true`). A newer
-  following snapshot that shows an account switched to protected updates the
-  stored profile even if another ingest stamped a later observation time.
-- `README.md` and `AGENTS.md` list every scoring criterion up front, in the
-  order `score` applies them.
-
-### Documentation
-
-- `AGENTS.md` and `README.md` now put post-first scoring up front: bios are a
-  weak fallback, and the `needs-posts` -> fetch recent posts ->
-  `ingest --account-posts` -> `score` loop runs before judging or cutting
-  uncertain accounts.
 
 ## [0.2.0] - 2026-12-18
 
