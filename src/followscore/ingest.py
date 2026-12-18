@@ -1,0 +1,881 @@
+"""Ingest X and Readwise exports into the SQLite feature store.
+
+Supported inputs (all read from files; this module never calls any API):
+
+* following snapshots: JSONL of user objects, a JSON list, or ``{"data": [...]}``
+* likes / bookmarks: ``{"posts": [...], "users": [...] | {id: user}}`` (both
+  ``users`` shapes are handled) or a bare list of posts
+* own posts: ``{"posts": [...]}`` or a list; reposts, replies and **quote-posts**
+  are attributed to the referenced author
+* Readwise highlights (``{"highlights": [...], "book_meta": {...}}``), Reader
+  docs (``{"docs": [...]}``) and DM saves (``[{"handle", "post_id", "ts"}]``)
+* decision logs: CSV with ``date, handle, user_id, status``
+
+Fixes over the previous generation of scripts:
+
+* ``users`` payloads given as a list are indexed instead of silently dropped
+* quote-posts are captured (expanded URL, includes, or a post-author index)
+* Readwise saves are deduplicated by canonical source across highlights,
+  Reader docs and DM saves, and authors are resolved by handle, normalized
+  display name and profile domain
+* profiles are merged across snapshots so unfollowed accounts keep their bios
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+import unicodedata
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .store import Store, utcnow
+
+X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+STATUS_RE = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/(?:#!/)?([A-Za-z0-9_]{1,20})/status(?:es)?/(\d+)",
+    re.IGNORECASE,
+)
+PROFILE_RE = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/(?:#!/)?@?([A-Za-z0-9_]{1,20})/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+RT_RE = re.compile(r"^\s*RT @([A-Za-z0-9_]{1,20})")
+RESERVED_PATHS = {"i", "home", "search", "intent", "share", "hashtag"}
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+def read_json(path: str | Path) -> Any:
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    if p.suffix == ".jsonl":
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    return json.loads(text)
+
+
+def parse_time(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, int | float):
+        return datetime.fromtimestamp(float(value), UTC)
+    s = str(value).strip()
+    for fmt in ("%a %b %d %H:%M:%S %z %Y",):  # legacy API format
+        try:
+            return datetime.strptime(s, fmt).astimezone(UTC)
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = datetime.strptime(s[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def iso(value: Any) -> str | None:
+    dt = parse_time(value)
+    return dt.isoformat() if dt else None
+
+
+def normalize_name(name: str | None) -> str:
+    """Lowercase, strip accents, emoji and punctuation, collapse whitespace."""
+    if not name:
+        return ""
+    s = unicodedata.normalize("NFKD", str(name))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.lower()
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def domain_of(url: str | None) -> str | None:
+    if not url:
+        return None
+    u = str(url).strip()
+    if "://" not in u:
+        u = "http://" + u
+    try:
+        host = (urlparse(u).hostname or "").lower()
+    except ValueError:
+        return None
+    host = host.removeprefix("www.")
+    if not host or host in {h.removeprefix("www.") for h in X_HOSTS} or "." not in host:
+        return None
+    return host
+
+
+def canonical_source_key(
+    url: str | None = None, doc_id: Any = None, post_id: Any = None
+) -> str | None:
+    """Canonical key for a saved source so the same post saved via different
+    channels (highlight, Reader doc, DM) maps to one key."""
+    if post_id:
+        return f"x:{post_id}"
+    if url:
+        m = STATUS_RE.search(str(url))
+        if m:
+            return f"x:{m.group(2)}"
+        u = str(url).strip()
+        try:
+            parts = urlparse(u if "://" in u else "http://" + u)
+            host = (parts.hostname or "").lower().removeprefix("www.")
+            path = parts.path.rstrip("/")
+            if host:
+                return f"url:{host}{path}" + (f"?{parts.query}" if parts.query else "")
+        except ValueError:
+            pass
+    if doc_id not in (None, ""):
+        return f"doc:{doc_id}"
+    return None
+
+
+def x_handle_from_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    m = STATUS_RE.search(str(url))
+    if m and m.group(1).lower() not in RESERVED_PATHS:
+        return m.group(1).lower()
+    m = PROFILE_RE.match(str(url).strip())
+    if m and m.group(1).lower() not in RESERVED_PATHS:
+        return m.group(1).lower()
+    return None
+
+
+def users_index(users: Any) -> dict[str, dict[str, Any]]:
+    """Index a ``users`` payload given as a list or as a dict keyed by id."""
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(users, dict):
+        for key, value in users.items():
+            if isinstance(value, dict):
+                uid = str(value.get("id") or key)
+                out[uid] = value
+            elif isinstance(value, str):
+                out[str(key)] = {"id": str(key), "username": value}
+    elif isinstance(users, list):
+        for value in users:
+            if isinstance(value, dict) and value.get("id") is not None:
+                out[str(value["id"])] = value
+    return out
+
+
+def _posts_of(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [p for p in payload if isinstance(p, dict)]
+    if isinstance(payload, dict):
+        for key in ("posts", "data", "tweets"):
+            if isinstance(payload.get(key), list):
+                return [p for p in payload[key] if isinstance(p, dict)]
+    return []
+
+
+def _users_of(payload: Any) -> dict[str, dict[str, Any]]:
+    idx: dict[str, dict[str, Any]] = {}
+    if isinstance(payload, dict):
+        idx.update(users_index(payload.get("users")))
+        inc = payload.get("includes")
+        if isinstance(inc, dict):
+            idx.update(users_index(inc.get("users")))
+    return idx
+
+
+def profile_from_user(u: dict[str, Any]) -> dict[str, Any]:
+    metrics = u.get("public_metrics") or {}
+    last_post_at = None
+    mrp = u.get("most_recent_post") or u.get("most_recent_tweet")
+    if isinstance(mrp, dict):
+        last_post_at = iso(mrp.get("created_at"))
+    entities = u.get("entities") or {}
+    expanded_url = u.get("url")
+    try:
+        urls = ((entities.get("url") or {}).get("urls")) or []
+        if urls and urls[0].get("expanded_url"):
+            expanded_url = urls[0]["expanded_url"]
+    except AttributeError:
+        pass
+    return {
+        "user_id": str(u["id"]) if u.get("id") is not None else None,
+        "username": u.get("username") or u.get("screen_name"),
+        "name": u.get("name"),
+        "description": u.get("description"),
+        "url": expanded_url,
+        "followers_count": metrics.get("followers_count", u.get("followers_count")),
+        "following_count": metrics.get("following_count", u.get("following_count")),
+        "post_count": metrics.get(
+            "post_count", metrics.get("tweet_count", u.get("statuses_count"))
+        ),
+        "listed_count": metrics.get("listed_count", u.get("listed_count")),
+        "created_at": iso(u.get("created_at")),
+        "last_post_at": last_post_at or iso(u.get("last_post_at")),
+        "verified": u.get("verified"),
+        "protected": u.get("protected"),
+    }
+
+
+def _following_users(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, dict):
+        for key in ("data", "users", "following"):
+            if isinstance(payload.get(key), list):
+                return [u for u in payload[key] if isinstance(u, dict)]
+        return []
+    if isinstance(payload, list):
+        return [u for u in payload if isinstance(u, dict)]
+    return []
+
+
+def _referenced(post: dict[str, Any]) -> list[dict[str, Any]]:
+    refs = post.get("referenced_tweets") or post.get("referenced_posts") or []
+    return [r for r in refs if isinstance(r, dict)]
+
+
+def _post_text(post: dict[str, Any]) -> str:
+    note = post.get("note_tweet")
+    if isinstance(note, dict) and note.get("text"):
+        return str(note["text"])
+    return str(post.get("text") or "")
+
+
+def _post_urls(post: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+    for container in (post.get("entities"), (post.get("note_tweet") or {}).get("entities")):
+        if isinstance(container, dict):
+            for u in container.get("urls") or []:
+                if isinstance(u, dict):
+                    for f in ("expanded_url", "unwound_url", "url"):
+                        if u.get(f):
+                            urls.append(str(u[f]))
+    return urls
+
+
+# ---------------------------------------------------------------------------
+# ingesters
+# ---------------------------------------------------------------------------
+@dataclass
+class IngestStats:
+    counts: dict[str, int] = field(default_factory=dict)
+
+    def add(self, key: str, n: int = 1) -> None:
+        self.counts[key] = self.counts.get(key, 0) + n
+
+
+def ingest_following(
+    store: Store,
+    path: str | Path,
+    taken_at: str | None = None,
+    declared_count: int | None = None,
+) -> int:
+    """Store a following snapshot and merge every profile into ``accounts``."""
+    payload = read_json(path)
+    users = _following_users(payload)
+    taken = iso(taken_at) or (iso(payload.get("fetched_at")) if isinstance(payload, dict) else None)
+    if not taken:
+        taken = (
+            datetime.fromtimestamp(Path(path).stat().st_mtime, UTC)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    ids: list[str] = []
+    for u in users:
+        prof = profile_from_user(u)
+        uid = store.upsert_account(prof, observed_at=taken, source="following")
+        if uid:
+            ids.append(uid)
+        for key in ("most_recent_post", "pinned_post", "most_recent_tweet", "pinned_tweet"):
+            p = u.get(key)
+            if isinstance(p, dict) and uid:
+                store.index_post(p.get("id"), uid, prof.get("username"))
+        if u.get("most_recent_post_id") and uid:
+            store.index_post(u.get("most_recent_post_id"), uid, prof.get("username"))
+    if declared_count is None and isinstance(payload, dict):
+        meta = payload.get("meta") or {}
+        declared_count = meta.get("following_count") or payload.get("following_count")
+    sid = store.add_snapshot(ids, taken, source=str(path), declared_count=declared_count)
+    store.commit()
+    return sid
+
+
+def _index_included_posts(store: Store, payload: Any, users: dict[str, dict[str, Any]]) -> None:
+    if not isinstance(payload, dict):
+        return
+    pools: list[Any] = []
+    inc = payload.get("includes")
+    if isinstance(inc, dict):
+        pools += [inc.get("tweets"), inc.get("posts")]
+    pools += [payload.get("referenced"), payload.get("included_posts")]
+    for pool in pools:
+        items = pool.values() if isinstance(pool, dict) else (pool or [])
+        for p in items:
+            if isinstance(p, dict) and p.get("id"):
+                aid = p.get("author_id")
+                uname = (users.get(str(aid)) or {}).get("username") if aid else None
+                store.index_post(p.get("id"), aid, uname)
+
+
+def ingest_activity(
+    store: Store, path: str | Path, kind: str, observed_at: str | None = None
+) -> dict[str, int]:
+    """Ingest likes or bookmarks (``kind`` is ``like`` or ``bookmark``)."""
+    if kind not in {"like", "bookmark"}:
+        raise ValueError("kind must be 'like' or 'bookmark'")
+    payload = read_json(path)
+    users = _users_of(payload)
+    observed = iso(observed_at) or utcnow()
+    for u in users.values():
+        store.upsert_account(profile_from_user(u), observed_at=observed, source=kind)
+    posts = _posts_of(payload)
+    _index_included_posts(store, payload, users)
+    stats = {"posts": 0, "recorded": 0, "unresolved_author": 0}
+    for p in posts:
+        stats["posts"] += 1
+        author_id = p.get("author_id")
+        author = p.get("author") if isinstance(p.get("author"), dict) else None
+        if not author_id and author:
+            author_id = author.get("id")
+        username = None
+        if author_id and str(author_id) in users:
+            username = users[str(author_id)].get("username")
+        if author and not username:
+            username = author.get("username")
+        if not author_id and not username:
+            username = x_handle_from_url(p.get("url"))
+        if not author_id and username:
+            acct = store.account_by_username(username)
+            author_id = acct["user_id"] if acct else None
+        if author_id:
+            store.index_post(p.get("id"), str(author_id), username)
+            # referenced posts by the same author (e.g. self-threads) are not indexed
+        if not author_id and not username:
+            stats["unresolved_author"] += 1
+            continue
+        if store.add_engagement(
+            kind,
+            user_id=str(author_id) if author_id else None,
+            username=username,
+            post_id=p.get("id"),
+            occurred_at=iso(p.get("created_at")),
+            source=kind,
+        ):
+            stats["recorded"] += 1
+    store.commit()
+    return stats
+
+
+def _resolve_reference(
+    store: Store,
+    post: dict[str, Any],
+    ref_id: str | None,
+    users: dict[str, dict[str, Any]],
+    included: dict[str, dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Find the author (id, username) of a referenced post."""
+    # 1. referenced post embedded with author
+    if ref_id and ref_id in included:
+        rp = included[ref_id]
+        aid = rp.get("author_id")
+        if aid:
+            return str(aid), (users.get(str(aid)) or {}).get("username")
+    # 2. expanded URL of the quoted post
+    if ref_id:
+        for url in _post_urls(post):
+            m = STATUS_RE.search(url)
+            if m and m.group(2) == str(ref_id) and m.group(1).lower() not in RESERVED_PATHS:
+                handle = m.group(1).lower()
+                acct = store.account_by_username(handle)
+                return (acct["user_id"] if acct else None), handle
+        # 3. post-author index built from likes, bookmarks, snapshots and posts
+        hit = store.post_author(ref_id)
+        if hit and (hit[0] or hit[1]):
+            aid, uname = hit
+            if not aid and uname:
+                acct = store.account_by_username(uname)
+                aid = acct["user_id"] if acct else None
+            return aid, uname
+    return None, None
+
+
+def ingest_posts(
+    store: Store, path: str | Path, self_id: str | None = None, observed_at: str | None = None
+) -> dict[str, int]:
+    """Ingest your own posts and record reposts, replies, quote-posts and mentions."""
+    payload = read_json(path)
+    users = _users_of(payload)
+    observed = iso(observed_at) or utcnow()
+    for u in users.values():
+        store.upsert_account(profile_from_user(u), observed_at=observed, source="posts")
+    posts = _posts_of(payload)
+    _index_included_posts(store, payload, users)
+    included: dict[str, dict[str, Any]] = {}
+    if isinstance(payload, dict):
+        inc = payload.get("includes") or {}
+        for pool in (inc.get("tweets"), inc.get("posts")) if isinstance(inc, dict) else ():
+            for p in pool or []:
+                if isinstance(p, dict) and p.get("id"):
+                    included[str(p["id"])] = p
+    for p in posts:  # own posts may themselves be referenced by later quotes
+        if p.get("id") and p.get("author_id"):
+            store.index_post(p.get("id"), p.get("author_id"))
+    if self_id is None:
+        authors = {str(p.get("author_id")) for p in posts if p.get("author_id")}
+        self_id = authors.pop() if len(authors) == 1 else None
+
+    stats = {
+        "posts": 0,
+        "repost": 0,
+        "reply": 0,
+        "quote": 0,
+        "mention": 0,
+        "original": 0,
+        "quote_unresolved": 0,
+        "reply_unresolved": 0,
+    }
+    for p in posts:
+        stats["posts"] += 1
+        when = iso(p.get("created_at"))
+        pid = str(p.get("id")) if p.get("id") else None
+        refs = _referenced(p)
+        kinds = {r.get("type"): str(r.get("id")) for r in refs if r.get("id")}
+        text = _post_text(p)
+        handled = False
+        if "retweeted" in kinds:
+            handled = True
+            m = RT_RE.match(str(p.get("text") or ""))
+            aid, uname = _resolve_reference(store, p, kinds["retweeted"], users, included)
+            if m:
+                uname = m.group(1).lower()
+                acct = store.account_by_username(uname)
+                aid = acct["user_id"] if acct else aid
+            if (aid or uname) and str(aid) != str(self_id):
+                store.add_engagement(
+                    "repost",
+                    user_id=aid,
+                    username=uname,
+                    post_id=pid,
+                    occurred_at=when,
+                    source="posts",
+                )
+                stats["repost"] += 1
+        if "quoted" in kinds:
+            handled = True
+            aid, uname = _resolve_reference(store, p, kinds["quoted"], users, included)
+            if (aid or uname) and str(aid) != str(self_id):
+                store.add_engagement(
+                    "quote",
+                    user_id=aid,
+                    username=uname,
+                    post_id=pid,
+                    occurred_at=when,
+                    source="posts",
+                )
+                stats["quote"] += 1
+            elif not (aid or uname):
+                stats["quote_unresolved"] += 1
+                store.conn.execute(
+                    "INSERT OR IGNORE INTO engagements(user_id, username, kind, post_id, "
+                    "occurred_at, source) VALUES(NULL, NULL, 'quote_unresolved', ?, ?, 'posts')",
+                    (pid, when),
+                )
+        if "replied_to" in kinds or p.get("in_reply_to_user_id"):
+            handled = True
+            aid = str(p["in_reply_to_user_id"]) if p.get("in_reply_to_user_id") else None
+            uname = None
+            if not aid and "replied_to" in kinds:
+                aid, uname = _resolve_reference(store, p, kinds["replied_to"], users, included)
+            if not aid and not uname:
+                m = re.match(r"^\s*@([A-Za-z0-9_]{1,20})", text)
+                if m:
+                    uname = m.group(1).lower()
+                    acct = store.account_by_username(uname)
+                    aid = acct["user_id"] if acct else None
+            if (aid or uname) and str(aid) != str(self_id):
+                store.add_engagement(
+                    "reply",
+                    user_id=aid,
+                    username=uname,
+                    post_id=pid,
+                    occurred_at=when,
+                    source="posts",
+                )
+                stats["reply"] += 1
+            elif not (aid or uname):
+                stats["reply_unresolved"] += 1
+        if not handled:
+            stats["original"] += 1
+        # mentions in original posts / quotes / replies
+        mentions = ((p.get("entities") or {}).get("mentions")) or []
+        rt = RT_RE.match(str(p.get("text") or ""))
+        for men in mentions:
+            if not isinstance(men, dict):
+                continue
+            uname = (men.get("username") or "").lower()
+            aid = str(men["id"]) if men.get("id") else None
+            if not uname and not aid:
+                continue
+            if "retweeted" in kinds and rt and uname == rt.group(1).lower():
+                continue
+            if aid and self_id and aid == str(self_id):
+                continue
+            if not aid and uname:
+                acct = store.account_by_username(uname)
+                aid = acct["user_id"] if acct else None
+            store.add_engagement(
+                "mention",
+                user_id=aid,
+                username=uname,
+                post_id=pid,
+                occurred_at=when,
+                source="posts",
+            )
+            stats["mention"] += 1
+    store.commit()
+    return stats
+
+
+def ingest_dms(store: Store, path: str | Path) -> int:
+    """Ingest DM interaction records: ``[{"handle"|"user_id", "ts", "post_id"?}]``.
+
+    Only the fact and time of interaction is stored, never message content.
+    """
+    payload = read_json(path)
+    items = payload if isinstance(payload, list) else (payload.get("dms") or [])
+    n = 0
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        uid = item.get("user_id") or item.get("id")
+        handle = item.get("handle") or item.get("username")
+        if not uid and not handle:
+            continue
+        if store.add_engagement(
+            "dm",
+            user_id=str(uid) if uid else None,
+            username=handle,
+            post_id=str(item.get("post_id") or f"dm:{i}:{item.get('ts')}"),
+            occurred_at=iso(item.get("ts") or item.get("created_at")),
+            source="dm",
+        ):
+            n += 1
+    store.commit()
+    return n
+
+
+# ---------------------------------------------------------------------------
+# Readwise
+# ---------------------------------------------------------------------------
+class EntityResolver:
+    """Resolve Readwise authors to X accounts by handle, name, then domain."""
+
+    def __init__(self, store: Store):
+        self.by_handle: dict[str, str] = {}
+        self.by_name: dict[str, set[str]] = {}
+        self.by_domain: dict[str, set[str]] = {}
+        for a in store.all_accounts():
+            uid = a["user_id"]
+            if a.get("username"):
+                self.by_handle[a["username"].lower()] = uid
+            nm = normalize_name(a.get("name"))
+            if nm:
+                self.by_name.setdefault(nm, set()).add(uid)
+            dom = domain_of(a.get("url"))
+            if dom:
+                self.by_domain.setdefault(dom, set()).add(uid)
+        for row in store.conn.execute(
+            "SELECT DISTINCT user_id, username FROM account_history WHERE username IS NOT NULL"
+        ):
+            self.by_handle.setdefault(row["username"].lower(), row["user_id"])
+
+    def resolve(
+        self,
+        handle: str | None = None,
+        name: str | None = None,
+        urls: Iterable[str | None] = (),
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return (user_id, username, resolved_by)."""
+        if handle:
+            h = handle.lstrip("@").lower()
+            if h in self.by_handle:
+                return self.by_handle[h], h, "handle"
+        for u in urls:
+            h = x_handle_from_url(u)
+            if h and h in self.by_handle:
+                return self.by_handle[h], h, "handle_url"
+        nm = normalize_name(name)
+        if nm and len(nm) >= 3:
+            ids = self.by_name.get(nm)
+            if ids and len(ids) == 1:
+                return next(iter(ids)), None, "name"
+            # "Name (@handle)" or "Name on X"
+            m = re.search(r"@([A-Za-z0-9_]{1,20})", str(name or ""))
+            if m and m.group(1).lower() in self.by_handle:
+                h = m.group(1).lower()
+                return self.by_handle[h], h, "handle"
+        for u in urls:
+            dom = domain_of(u)
+            if dom:
+                ids = self.by_domain.get(dom)
+                if ids and len(ids) == 1:
+                    return next(iter(ids)), None, "domain"
+        if handle:
+            return None, handle.lstrip("@").lower(), None
+        return None, None, None
+
+
+def _book_meta_lookup(book_meta: Any) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(book_meta, dict):
+        for k, v in book_meta.items():
+            if isinstance(v, dict):
+                out[str(k)] = v
+    elif isinstance(book_meta, list):
+        for v in book_meta:
+            if isinstance(v, dict) and v.get("id") is not None:
+                out[str(v["id"])] = v
+    return out
+
+
+def ingest_readwise_highlights(store: Store, path: str | Path) -> dict[str, int]:
+    payload = read_json(path)
+    if isinstance(payload, dict):
+        highlights = payload.get("highlights") or payload.get("results") or []
+        books = _book_meta_lookup(payload.get("book_meta") or payload.get("books"))
+    else:
+        highlights, books = payload, {}
+    resolver = EntityResolver(store)
+    stats = {"highlights": 0, "sources": 0, "resolved": 0}
+    seen: set[str] = set()
+    for h in highlights:
+        if not isinstance(h, dict):
+            continue
+        stats["highlights"] += 1
+        book = books.get(str(h.get("book_id")), {})
+        source_url = h.get("book_source_url") or book.get("source_url") or h.get("url")
+        key = canonical_source_key(source_url, doc_id=h.get("book_id"))
+        if key is None:
+            key = f"hl:{h.get('id')}"
+        author = h.get("book_author") or book.get("author")
+        handle = x_handle_from_url(source_url)
+        if not handle and author and str(author).startswith("@"):
+            handle = str(author).lstrip("@")
+        title = h.get("book_title") or book.get("title")
+        name = author
+        if not name and title:
+            # X threads are often titled "<Name> on X: ..." or "Thread by <Name>"
+            m = re.match(r"\s*(?:Thread by )?(.+?)(?: on (?:X|Twitter))?(?::|$)", str(title))
+            name = m.group(1) if m else None
+        uid, uname, how = resolver.resolve(
+            handle=handle, name=name, urls=[source_url, h.get("url")]
+        )
+        store.add_readwise_save(
+            key,
+            "highlight",
+            user_id=uid,
+            username=uname or handle,
+            author_name=name,
+            author_domain=domain_of(source_url),
+            saved_at=iso(h.get("highlighted_at") or h.get("updated")),
+            resolved_by=how,
+        )
+        if key not in seen:
+            seen.add(key)
+            stats["sources"] += 1
+            if uid:
+                stats["resolved"] += 1
+    store.commit()
+    return stats
+
+
+def ingest_reader_docs(store: Store, path: str | Path) -> dict[str, int]:
+    payload = read_json(path)
+    if isinstance(payload, dict):
+        docs = payload.get("docs") or payload.get("results") or []
+    else:
+        docs = payload
+    resolver = EntityResolver(store)
+    stats = {"docs": 0, "resolved": 0}
+    for d in docs:
+        if not isinstance(d, dict) or d.get("is_deleted"):
+            continue
+        stats["docs"] += 1
+        src = d.get("source_url") or d.get("url")
+        key = canonical_source_key(src, doc_id=d.get("id"))
+        if key is None:
+            continue
+        handle = x_handle_from_url(src)
+        author = d.get("author")
+        uid, uname, how = resolver.resolve(handle=handle, name=author, urls=[src, d.get("url")])
+        store.add_readwise_save(
+            key,
+            "reader",
+            user_id=uid,
+            username=uname or handle,
+            author_name=author,
+            author_domain=domain_of(src),
+            saved_at=iso(d.get("saved_at") or d.get("created_at")),
+            resolved_by=how,
+        )
+        if uid:
+            stats["resolved"] += 1
+    store.commit()
+    return stats
+
+
+def ingest_readwise_dm_saves(store: Store, path: str | Path) -> dict[str, int]:
+    """Ingest saves recorded from DM/share links: ``[{"handle", "post_id", "ts"}]``."""
+    payload = read_json(path)
+    items = payload if isinstance(payload, list) else (payload.get("saves") or [])
+    resolver = EntityResolver(store)
+    stats = {"saves": 0, "resolved": 0}
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        stats["saves"] += 1
+        handle = item.get("handle") or item.get("username")
+        key = canonical_source_key(item.get("url"), post_id=item.get("post_id"))
+        if key is None:
+            key = f"dm:{i}:{item.get('ts')}"
+        uid, uname, how = resolver.resolve(handle=handle, name=item.get("name"))
+        if not uid and item.get("user_id"):
+            uid, how = str(item["user_id"]), "user_id"
+        store.add_readwise_save(
+            key,
+            "dm",
+            user_id=uid,
+            username=uname or (handle.lower() if handle else None),
+            author_name=item.get("name"),
+            saved_at=iso(item.get("ts")),
+            resolved_by=how,
+        )
+        if uid:
+            stats["resolved"] += 1
+    store.commit()
+    return stats
+
+
+def deduplicated_save_counts(store: Store) -> dict[str, dict[str, Any]]:
+    """Per-account count of distinct canonical sources saved, across all origins."""
+    per: dict[str, dict[str, Any]] = {}
+    unresolved_by_key: dict[str, str] = {}
+    rows = store.readwise_saves()
+    # A source resolved in one origin lends its identity to the same source in others.
+    for r in rows:
+        if r["user_id"]:
+            unresolved_by_key[r["source_key"]] = r["user_id"]
+    handle_to_id = {
+        a["username"].lower(): a["user_id"] for a in store.all_accounts() if a.get("username")
+    }
+    for r in rows:
+        uid = r["user_id"] or unresolved_by_key.get(r["source_key"])
+        if not uid and r["username"]:
+            uid = handle_to_id.get(r["username"].lower())
+        if not uid:
+            continue
+        slot = per.setdefault(uid, {"sources": set(), "last_saved_at": None, "origins": set()})
+        slot["sources"].add(r["source_key"])
+        slot["origins"].add(r["origin"])
+        if r["saved_at"] and (
+            slot["last_saved_at"] is None or r["saved_at"] > slot["last_saved_at"]
+        ):
+            slot["last_saved_at"] = r["saved_at"]
+    return {
+        uid: {
+            "saves": len(v["sources"]),
+            "last_saved_at": v["last_saved_at"],
+            "origins": sorted(v["origins"]),
+        }
+        for uid, v in per.items()
+    }
+
+
+# ---------------------------------------------------------------------------
+# decisions
+# ---------------------------------------------------------------------------
+STATUS_MAP = {
+    "kept": "keep",
+    "keep": "keep",
+    "unfollowed": "cut",
+    "cut": "cut",
+    "unfollow": "cut",
+    "suggested": "approved_cut",
+    "approved_cut": "approved_cut",
+    "never_touch": "never_touch",
+    "protected": "never_touch",
+    "known_identity": "known_identity",
+    "known": "known_identity",
+}
+
+
+def ingest_decisions(store: Store, path: str | Path, wave: str | None = None) -> dict[str, int]:
+    """Ingest a decision log CSV (``date,handle,user_id,status``) or JSON list."""
+    p = Path(path)
+    if p.suffix == ".csv":
+        with p.open(newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+    else:
+        payload = read_json(p)
+        rows = payload if isinstance(payload, list) else payload.get("decisions") or []
+    stats: dict[str, int] = {}
+    for r in rows:
+        status = str(r.get("status") or r.get("decision") or "").strip().lower()
+        decision = STATUS_MAP.get(status)
+        if not decision:
+            stats["skipped"] = stats.get("skipped", 0) + 1
+            continue
+        uid = r.get("user_id") or r.get("id")
+        handle = r.get("handle") or r.get("username")
+        store.add_decision(
+            decision,
+            user_id=str(uid) if uid not in (None, "") else None,
+            username=handle,
+            decided_at=iso(r.get("date") or r.get("decided_at")),
+            wave=r.get("wave") or wave or (r.get("date") or None),
+            note=r.get("note"),
+        )
+        stats[decision] = stats.get(decision, 0) + 1
+    store.commit()
+    return stats
+
+
+def ingest_handle_list(store: Store, path: str | Path, decision: str) -> int:
+    """Ingest a plain list of handles / user ids (one per line, or CSV/JSON)."""
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    items: list[str] = []
+    if p.suffix == ".json":
+        payload = json.loads(text)
+        items = [
+            str(x if not isinstance(x, dict) else (x.get("handle") or x.get("user_id")))
+            for x in payload
+        ]
+    else:
+        for line in text.splitlines():
+            cell = line.split(",")[0].strip()
+            if cell and cell.lower() not in {"handle", "username", "user_id"}:
+                items.append(cell)
+    n = 0
+    for it in items:
+        it = it.strip().lstrip("@")
+        if not it:
+            continue
+        if it.isdigit():
+            store.add_decision(decision, user_id=it)
+        else:
+            store.add_decision(decision, user_id=None, username=it)
+        n += 1
+    store.commit()
+    return n
+
+
+def set_live_following(store: Store, count: int, fetched_at: str | None = None) -> None:
+    """Record a freshly fetched live following count (e.g. from the profile)."""
+    store.set_meta("live_following_count", int(count))
+    store.set_meta("live_following_fetched_at", iso(fetched_at) or utcnow())
+    store.commit()

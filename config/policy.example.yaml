@@ -1,0 +1,40 @@
+# Example policy and model configuration for followscore.
+# Copy into your private FOLLOWSCORE_CONFIG_DIR as policy.yaml and adjust.
+
+# Personal affinity tiers, computed from DEDUPLICATED Readwise saves and your
+# own X activity. A save is one canonical source (a post, thread or document),
+# so the same post saved as a highlight, a Reader doc and a DM counts once.
+affinity:
+  strong_saves: 5        # A2: >= 5 deduplicated saves
+  moderate_saves: 1      # A1: >= 1 deduplicated save, or any like/bookmark
+  strong_kinds: [reply, quote, dm]   # any of these from you -> A2
+
+# Recency decay half-lives in days.
+recency:
+  engagement_half_life_days: 180
+  decision_half_life_days: 365
+  dormant_after_days: 365
+
+# Feed cost / noise signals.
+feed_cost:
+  high_volume_posts_per_day: 20
+  repost_heavy_ratio: 0.7   # share of the account's posts that are reposts/replies
+
+# Learned model.
+model:
+  l2: 1.0
+  folds: 5
+  seed: 7
+
+# Bucket thresholds on the model's keep probability.
+buckets:
+  likely_keep_prob: 0.60
+  likely_cut_prob: 0.40
+  ask_batch_size: 20        # most uncertain accounts surfaced per weekly review
+
+prominence:
+  prominent_followers: 50000   # used only as a tiebreaker for on-pillar builders
+
+# Optional following-count target. When set and you are already at or below it,
+# no extra cuts are backfilled from the Ask bucket.
+target_following: null

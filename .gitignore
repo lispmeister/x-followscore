@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Private data never belongs in this repository.
+# Keep snapshots, exports, decision logs and databases in FOLLOWSCORE_DATA_DIR.
+data/
+private/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.jsonl
+*.csv
+*.tsv
+*.parquet
+*.env
+live_meta.env
+.env
+.env.*
+*snapshot*
+*readwise*
+*bookmark*
+*likes*
+*dm_*
+*_dms*
+config/*.yaml
+!config/*.example.yaml
+reports/
+out/

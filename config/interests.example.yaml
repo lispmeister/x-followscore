@@ -1,0 +1,204 @@
+# Example topic configuration for followscore.
+# Copy this file into your private FOLLOWSCORE_CONFIG_DIR as interests.yaml and
+# edit the pillars to match your own interests. Never commit your private copy.
+#
+# Patterns are matched case-insensitively against an account's name, bio and
+# profile URL. Each pattern is wrapped in word boundaries automatically, so
+# `space` matches "space" but not "workspace". Write patterns as plain phrases
+# or regular expressions; `weight` scales how much one match contributes.
+
+pillars:
+  ai_research:
+    weight: 1.0
+    patterns:
+      - AI
+      - artificial intelligence
+      - machine learning
+      - deep learning
+      - LLMs?
+      - language models?
+      - AI agents?
+      - neural networks?
+      - AI research(er)?
+      - inference
+      - open weights
+  software_open_source:
+    weight: 1.0
+    patterns:
+      - open[ -]source
+      - software engineer(ing)?
+      - compilers?
+      - distributed systems
+      - operating systems
+      - programming languages?
+      - rust
+      - linux
+      - databases?
+      - cybersecurity
+      - semiconductors?
+      - hardware
+  space:
+    weight: 1.0
+    patterns:
+      - space
+      - spaceflight
+      - rockets?
+      - orbital
+      - satellites?
+      - launch vehicles?
+      - lunar
+      - mars
+      - astronauts?
+      - astrophysics
+  energy_nuclear:
+    weight: 1.0
+    patterns:
+      - nuclear
+      - fission
+      - fusion
+      - reactors?
+      - SMRs?
+      - uranium
+      - thorium
+      - molten salt
+      - tokamak
+      - stellarator
+      - energy abundance
+      - grid
+  synthetic_fuels_chemistry:
+    weight: 0.8
+    patterns:
+      - synthetic fuels?
+      - e-?fuels?
+      - petrochemicals?
+      - catalysis
+      - electrofuels?
+      - chemical engineering
+      - Fischer-Tropsch
+  freedom_philosophy:
+    weight: 0.9
+    patterns:
+      - freedom to compute
+      - free speech
+      - civil liberties
+      - objectivism
+      - objectivist
+      - Ayn Rand
+      - libertarian
+      - free markets?
+      - sovereignty
+      - accelerationis[mt]
+      - e/acc
+      - abundance
+  dynamism_defense:
+    weight: 0.9
+    patterns:
+      - American dynamism
+      - re-?industriali[sz](e|ation|ing)
+      - manufacturing
+      - defen[cs]e tech
+      - hard tech
+      - industrial base
+      - shipbuilding
+      - supply chains?
+  science_scifi:
+    weight: 0.8
+    patterns:
+      - physics
+      - mathematics
+      - mathematician
+      - physicist
+      - science fiction
+      - sci-?fi
+      - hard SF
+      - novelist
+      - complexity
+      - materials science
+  longevity_bio:
+    weight: 0.6
+    patterns:
+      - longevity
+      - biotech(nology)?
+      - biohacking
+      - synthetic biology
+      - aging research
+
+# Off-topic / noise flags. A match raises the account's off_topic feature and
+# is shown as a reason; it never cuts an account on its own.
+off_topic:
+  crypto_promoter:
+    weight: 1.0
+    patterns:
+      - airdrops?
+      - presale
+      - "100x"
+      - "1000x"
+      - memecoins?
+      - shitcoins?
+      - DM for (promo|collab)
+      - paid (promo|promotion)s?
+      - signals? group
+      - giveaways?
+  engagement_farming:
+    weight: 0.8
+    patterns:
+      - follow back
+      - growth hack(er|ing)?
+      - DM me to grow
+      - link in bio
+
+# Account archetype patterns, evaluated on name + bio. The first matching
+# archetype in `priority` order wins; otherwise heuristics apply.
+archetypes:
+  priority: [company_brand, media_aggregator, builder_researcher, founder_operator, domain_analyst, curator_commentator]
+  builder_researcher:
+    - engineer(ing)?
+    - researcher
+    - scientist
+    - building
+    - builds?
+    - hacking on
+    - working on
+    - professor
+    - PhD
+    - maintainer
+    - developer
+  founder_operator:
+    - founder
+    - co-?founder
+    - CEO
+    - CTO
+    - COO
+    - operator
+    - GP at
+    - partner at
+    - investor
+  domain_analyst:
+    - analyst
+    - economist
+    - historian
+    - policy
+    - strategist
+    - forecaster
+  curator_commentator:
+    - curator
+    - commentator
+    - writer
+    - newsletter
+    - podcaster
+    - essays
+    - threads
+  company_brand:
+    - official (account|page)
+    - we build
+    - we're building
+    - our (product|platform|mission)
+    - customer support
+  media_aggregator:
+    - news
+    - daily
+    - updates
+    - aggregator
+    - bot
+    - headlines
+    - breaking
