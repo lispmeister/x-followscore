@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-18
+
 ### Changed
 
 - **Deployment and CI use `uv`:** committed `uv.lock`; `README.md`, `AGENTS.md`,
@@ -16,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GitHub Actions CI installs with `astral-sh/setup-uv` and
   `uv sync --frozen --extra dev`. Dev extras stay in
   `[project.optional-dependencies] dev`, so `pip install -e ".[dev]"` still works.
+
+### Fixed
+
+- **Copy-paste install instructions:** the command examples in the `README.md`
+  quick start and queue sections and in `SKILL.md` (Steps 1-7) used a bare
+  `followscore ...`, which fails with "command not found" after `uv sync`
+  unless the `.venv` is activated. They now use `uv run followscore ...`, so
+  every copied command works out of the box. `SKILL.md` Step 1 also shows the
+  clone and `cd` steps for a fresh setup.
 
 ## [0.3.0] - 2026-12-18
 

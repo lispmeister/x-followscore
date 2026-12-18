@@ -2,7 +2,7 @@
 
 [![Project status: beta](https://img.shields.io/badge/project%20status-beta-yellow.svg)](https://github.com/lispmeister/x-followscore)
 [![CI](https://github.com/lispmeister/x-followscore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lispmeister/x-followscore/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.3.1-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange)](CHANGELOG.md)
@@ -74,20 +74,20 @@ pip install -e .             # add ".[dev]" for pytest and ruff
 
 ## Quick start (one environment variable)
 
-Keep all private data and private config **outside** the repository. The commands below assume `followscore` is on your `PATH` (activated `.venv` or `uv tool install`); otherwise prefix each one with `uv run` (e.g. `uv run followscore init`).
+Keep all private data and private config **outside** the repository. Run each command from the checkout with `uv run followscore ...` as shown, so it uses the isolated `.venv`. If you activated the `.venv` or installed the CLI with `uv tool install`, you can drop the `uv run` prefix.
 
 ```bash
 export FOLLOWSCORE_DATA_DIR=~/followscore-data
-followscore init
+uv run followscore init
 ```
 
 `followscore init` creates `$FOLLOWSCORE_DATA_DIR/config/interests.yaml` and `$FOLLOWSCORE_DATA_DIR/config/policy.yaml`, which are **auto-discovered** automatically (you can still override with `FOLLOWSCORE_CONFIG_DIR` or `--config-dir`).
 
 ```bash
 # 1. Ingest exports (either auto-detected from a folder or via explicit flags)
-followscore ingest --raw-dir "$FOLLOWSCORE_DATA_DIR/raw"
+uv run followscore ingest --raw-dir "$FOLLOWSCORE_DATA_DIR/raw"
 # or explicitly:
-followscore ingest \
+uv run followscore ingest \
   --following following.jsonl \
   --likes likes.json \
   --bookmarks bookmarks.json \
@@ -95,25 +95,25 @@ followscore ingest \
   --account-posts timeline_posts.json
 
 # 2. Preflight check
-followscore doctor --json
+uv run followscore doctor --json
 
 # 3. Train (once you have enough keep/cut labels) and score (works day-one in cold-start mode)
-followscore train --json
-followscore score --json
+uv run followscore train --json
+uv run followscore score --json
 
 # 4. Post-first loop: find uncertain / Likely cut accounts that lack post evidence,
 #    fetch their recent posts (e.g. via your agent's X connector), ingest, and re-score.
 #    Repeat until needs-posts has nothing left. Don't judge or cut from bios alone.
-followscore needs-posts --limit 30 --json
-followscore ingest --account-posts "$FOLLOWSCORE_DATA_DIR/raw/account_posts.json"
-followscore score --json
+uv run followscore needs-posts --limit 30 --json
+uv run followscore ingest --account-posts "$FOLLOWSCORE_DATA_DIR/raw/account_posts.json"
+uv run followscore score --json
 
 # 5. Judge in-session (the judge sees recent posts), triage, log decisions, and report
-followscore judge-export --bucket Ask --limit 30 --format prompt
-followscore judge-import judge_output.json --json
-followscore next-batch --limit 20 --json
-followscore decide --keep @example_builder --cut @example_noise --known @example_friend
-followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
+uv run followscore judge-export --bucket Ask --limit 30 --format prompt
+uv run followscore judge-import judge_output.json --json
+uv run followscore next-batch --limit 20 --json
+uv run followscore decide --keep @example_builder --cut @example_noise --known @example_friend
+uv run followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 ```
 
 **The post-first loop:** `needs-posts` -> fetch recent posts -> `ingest --account-posts` -> `score`. Run it before judging or recommending cuts on any borderline, **Ask**, or **Likely cut** account that has little or no cached post history. A score based on the bio alone is only a provisional guess.
@@ -165,28 +165,28 @@ There are no explicit protection overrides. Legacy `never_touch` lists and rows 
 
 ```bash
 # 1. After the user approves a list, enqueue exactly those accounts (handles or user ids)
-followscore queue add @example_noise @example_dormant --note "approved batch" --json
-followscore queue add --from-file approved.txt --json      # txt (one per line) or CSV
+uv run followscore queue add @example_noise @example_dormant --note "approved batch" --json
+uv run followscore queue add --from-file approved.txt --json      # txt (one per line) or CSV
 
 # 2. Check the budget before each round
-followscore queue status --json
+uv run followscore queue status --json
 
 # 3. Get the accounts allowed right now (at most min(limit, allowed_now))
-followscore queue next --limit 30 --json
+uv run followscore queue next --limit 30 --json
 
 # 4. After each confirmed unfollow in the browser, mark it done.
 #    By default this also logs a `cut` decision so the model learns from it.
-followscore queue done @example_noise --json
-followscore queue done @example_dormant --no-decide --json  # skip the cut decision
+uv run followscore queue done @example_noise --json
+uv run followscore queue done @example_dormant --no-decide --json  # skip the cut decision
 
 # If X rate-limits, shows an error toast, or asks for a challenge: record it and stop
-followscore queue rate-limit --detail "rate limit toast" --json
+uv run followscore queue rate-limit --detail "rate limit toast" --json
 
 # Cancel pending items (for example accounts the user decided to keep)
-followscore queue remove @example_dormant --json
+uv run followscore queue remove @example_dormant --json
 
 # Inspect the queue
-followscore queue list --status pending --json    # pending | done | skipped | removed | all
+uv run followscore queue list --status pending --json    # pending | done | skipped | removed | all
 ```
 
 - `queue status` reports `pending`, `done`, unfollows in the last 15 and 60 minutes, `allowed_now`, `backoff_active`, and `next_available_at` when throttled or backed off.
