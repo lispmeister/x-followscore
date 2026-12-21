@@ -400,6 +400,18 @@ def _observed_at(payload: Any, override: str | None) -> str:
     return iso(override) or iso(fetched) or utcnow()
 
 
+def _ingest_profiles(
+    store: Store, payload: Any, observed_at: str | None, source: str
+) -> dict[str, dict[str, Any]]:
+    users = _users_of(payload)
+    observed = _observed_at(payload, observed_at)
+    for user in users.values():
+        store.upsert_account(profile_from_user(user), observed_at=observed, source=source)
+    if users:
+        store.resolve_engagements()
+    return users
+
+
 def ingest_activity(
     store: Store, path: str | Path, kind: str, observed_at: str | None = None
 ) -> dict[str, int]:
@@ -407,10 +419,7 @@ def ingest_activity(
     if kind not in {"like", "bookmark"}:
         raise ValueError("kind must be 'like' or 'bookmark'")
     payload = read_json(path)
-    users = _users_of(payload)
-    observed = _observed_at(payload, observed_at)
-    for u in users.values():
-        store.upsert_account(profile_from_user(u), observed_at=observed, source=kind)
+    users = _ingest_profiles(store, payload, observed_at, kind)
     posts = _posts_of(payload)
     _index_included_posts(store, payload, users)
     stats = {"posts": 0, "recorded": 0, "posts_captured": 0, "unresolved_author": 0}
@@ -428,8 +437,9 @@ def ingest_activity(
         if not author_id and not username:
             username = x_handle_from_url(p.get("url"))
         if not author_id and username:
-            acct = store.account_by_username(username)
-            author_id = acct["user_id"] if acct else None
+            author_id = store.engagement_recipient(
+                kind, username, p.get("id"), iso(p.get("created_at")), kind
+            )
         if author_id:
             store.index_post(p.get("id"), str(author_id), username)
             if _record_account_post(store, p, str(author_id), source=kind):
@@ -472,11 +482,9 @@ def _resolve_reference(
             m = STATUS_RE.search(url)
             if m and m.group(2) == str(ref_id) and m.group(1).lower() not in RESERVED_PATHS:
                 handle = m.group(1).lower()
-                acct = store.account_by_username(handle)
-                return (acct["user_id"] if acct else None), handle
+                return None, handle
         if hit and hit[1]:
-            acct = store.account_by_username(hit[1])
-            return (acct["user_id"] if acct else None), hit[1]
+            return None, hit[1]
     return None, None
 
 
@@ -485,10 +493,7 @@ def ingest_posts(
 ) -> dict[str, int]:
     """Ingest your own posts and record reposts, replies, quote-posts and mentions."""
     payload = read_json(path)
-    users = _users_of(payload)
-    observed = _observed_at(payload, observed_at)
-    for u in users.values():
-        store.upsert_account(profile_from_user(u), observed_at=observed, source="posts")
+    users = _ingest_profiles(store, payload, observed_at, "posts")
     posts = _posts_of(payload)
     _index_included_posts(store, payload, users)
     included = _included_posts_map(payload)
@@ -527,10 +532,12 @@ def ingest_posts(
             handled = True
             m = RT_RE.match(str(p.get("text") or ""))
             aid, uname = _resolve_reference(store, p, kinds["retweeted"], users, included)
+            if not aid and uname:
+                aid = store.engagement_recipient("repost", uname, pid, when, "posts")
             if m and not aid:
+                # An expanded URL may name an unknown former handle.
                 uname = m.group(1).lower()
-                acct = store.account_by_username(uname)
-                aid = acct["user_id"] if acct else aid
+                aid = store.engagement_recipient("repost", uname, pid, when, "posts")
             if (aid or uname) and str(aid) != str(self_id):
                 inserted = store.add_engagement(
                     "repost",
@@ -544,6 +551,8 @@ def ingest_posts(
         if "quoted" in kinds:
             handled = True
             aid, uname = _resolve_reference(store, p, kinds["quoted"], users, included)
+            if not aid and uname:
+                aid = store.engagement_recipient("quote", uname, pid, when, "posts")
             if (aid or uname) and str(aid) != str(self_id):
                 inserted = store.add_engagement(
                     "quote",
@@ -571,8 +580,8 @@ def ingest_posts(
                 m = re.match(r"^\s*@([A-Za-z0-9_]{1,20})", text)
                 if m:
                     uname = m.group(1).lower()
-                    acct = store.account_by_username(uname)
-                    aid = acct["user_id"] if acct else None
+            if not aid and uname:
+                aid = store.engagement_recipient("reply", uname, pid, when, "posts")
             if (aid or uname) and str(aid) != str(self_id):
                 inserted = store.add_engagement(
                     "reply",
@@ -599,11 +608,10 @@ def ingest_posts(
                 continue
             if "retweeted" in kinds and rt and uname == rt.group(1).lower():
                 continue
+            if not aid and uname:
+                aid = store.engagement_recipient("mention", uname, pid, when, "posts")
             if aid and self_id and aid == str(self_id):
                 continue
-            if not aid and uname:
-                acct = store.account_by_username(uname)
-                aid = acct["user_id"] if acct else None
             inserted = store.add_engagement(
                 "mention",
                 user_id=aid,
@@ -643,10 +651,7 @@ def ingest_account_posts(
     * {handle_or_user_id: [posts...]} mapping
     """
     payload = read_json(path)
-    users = _users_of(payload)
-    observed = _observed_at(payload, observed_at)
-    for u in users.values():
-        store.upsert_account(profile_from_user(u), observed_at=observed, source="account_posts")
+    users = _ingest_profiles(store, payload, observed_at, "account_posts")
     _index_included_posts(store, payload, users)
 
     entries: list[tuple[str | None, dict[str, Any]]] = []

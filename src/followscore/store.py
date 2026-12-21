@@ -27,8 +27,13 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+# Only ISO dates belong in the time index. Other inputs (including SQLite's
+# non-deterministic 'now') stay available for the legacy parser in queue.budget.
+EVENT_TIME_SQL = "julianday(CASE WHEN occurred_at GLOB '????-??-??*' THEN occurred_at END)"
 
 ENGAGEMENTS_TABLE = """
 CREATE TABLE IF NOT EXISTS engagements (
@@ -180,13 +185,15 @@ CREATE TABLE IF NOT EXISTS unfollow_queue (
     added_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     note TEXT,
-    approved_by TEXT
+    approved_by TEXT,
+    reservation_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_unfollow_queue_handle ON unfollow_queue(handle);
 
 CREATE TABLE IF NOT EXISTS queue_reservations (
     user_id TEXT PRIMARY KEY REFERENCES unfollow_queue(user_id),
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    reservation_id TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS unfollow_events (
@@ -198,6 +205,8 @@ CREATE TABLE IF NOT EXISTS unfollow_events (
     detail TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_unfollow_events_time ON unfollow_events(event_type, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_unfollow_events_utc
+    ON unfollow_events(event_type, {EVENT_TIME_SQL});
 """
 
 PROFILE_FIELDS = (
@@ -233,15 +242,33 @@ class Store:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.executescript(SCHEMA)
-        if int(self.get_meta("schema_version") or 0) < SCHEMA_VERSION:
-            self._migrate()
+        try:
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            has_meta = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
+            ).fetchone()
+            if not has_meta or self._schema_version() < SCHEMA_VERSION:
+                self._migrate()
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def _schema_version(self) -> int:
+        version = int(self.get_meta("schema_version") or 0)
+        if version > SCHEMA_VERSION:
+            raise ValueError(
+                f"Database schema {version} is newer than supported ({SCHEMA_VERSION})"
+            )
+        return version
 
     def _migrate(self) -> None:
-        # SQLite cannot drop a table-level UNIQUE constraint in place.
         with self.conn:
-            self.conn.execute("BEGIN IMMEDIATE")
+            # executescript commits any prior transaction, so start inside the script.
+            self.conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            # A different process may have upgraded while we waited for the lock.
+            if self._schema_version() == SCHEMA_VERSION:
+                return
+            # SQLite cannot drop a table-level UNIQUE constraint in place.
             indexes = self.conn.execute("PRAGMA index_list(engagements)").fetchall()
             if any(row["origin"] == "u" for row in indexes):
                 self.conn.execute("ALTER TABLE engagements RENAME TO engagements_old")
@@ -250,9 +277,40 @@ class Store:
                 self.conn.execute("DROP TABLE engagements_old")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_eng_user ON engagements(user_id)")
             self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_eng_pending ON engagements(username) "
+                "WHERE user_id IS NULL AND username IS NOT NULL"
+            )
+            self.conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_eng_recipient ON engagements("
                 "kind, post_id, source, COALESCE('id:' || user_id, '@' || lower(username), ''))"
             )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_eng_handle_time ON engagements("
+                "username, kind, source, occurred_at) WHERE username IS NOT NULL"
+            )
+            changes = self.conn.total_changes
+            self.resolve_engagements()
+            if self.conn.total_changes > changes and self.latest_run_id():
+                self.invalidate_scores()
+            columns = self.conn.execute("PRAGMA table_info(queue_reservations)")
+            if "reservation_id" not in {r["name"] for r in columns}:
+                self.conn.execute(
+                    "ALTER TABLE queue_reservations ADD COLUMN reservation_id "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
+                self.conn.execute(
+                    "UPDATE queue_reservations SET reservation_id = lower(hex(randomblob(16)))"
+                )
+            columns = self.conn.execute("PRAGMA table_info(unfollow_queue)")
+            if "reservation_count" not in {r["name"] for r in columns}:
+                self.conn.execute(
+                    "ALTER TABLE unfollow_queue ADD COLUMN reservation_count "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
+                self.conn.execute(
+                    "UPDATE unfollow_queue SET reservation_count = 1 "
+                    "WHERE user_id IN (SELECT user_id FROM queue_reservations)"
+                )
             self.set_meta("schema_version", SCHEMA_VERSION)
 
     # -- lifecycle ---------------------------------------------------------
@@ -431,6 +489,7 @@ class Store:
             "INSERT OR IGNORE INTO snapshot_members(snapshot_id, user_id) VALUES(?, ?)",
             [(sid, m) for m in ids],
         )
+        self.resolve_engagements()
         return sid
 
     def latest_snapshot(self) -> dict[str, Any] | None:
@@ -580,6 +639,65 @@ class Store:
         return out
 
     # -- engagements -------------------------------------------------------
+    def engagement_recipient(
+        self, kind: str, username: str, post_id: str | None, occurred_at: str | None, source: str
+    ) -> str | None:
+        """On a handle-only replay, prefer the recipient recorded for this event."""
+        handle = username.lstrip("@").lower()
+        if post_id:
+            match, params = "post_id = ?", (str(post_id),)
+        else:
+            match = "occurred_at IS ? AND post_id = kind || ':' || user_id || ':' || ?"
+            params = (occurred_at, str(occurred_at))
+        existing = self.conn.execute(
+            "SELECT user_id FROM engagements WHERE user_id IS NOT NULL "
+            "AND username = ? AND kind = ? AND source = ? AND " + match,
+            (handle, kind, source, *params),
+        ).fetchone()
+        if existing:
+            return existing["user_id"]
+        account = self.account_by_username(handle)
+        return account["user_id"] if account else None
+
+    def resolve_engagements(self) -> None:
+        """Bind handle-only events after a complete profile batch, skipping ambiguous names."""
+        rows = self.conn.execute(
+            "SELECT * FROM engagements WHERE user_id IS NULL AND username IS NOT NULL"
+        ).fetchall()
+        if rows:
+            owners = self.unique_handles()
+            for row in rows:
+                if uid := owners.get(row["username"].lower()):
+                    self._bind_engagement(row, uid)
+
+    def _bind_engagement(self, row: sqlite3.Row, uid: str) -> None:
+        post, kind, when = row["post_id"], row["kind"], row["occurred_at"]
+        # Events without a source post used the original handle in their fallback key.
+        if post == f"{kind}:{row['username']}:{when}":
+            post = f"{kind}:{uid}:{when}"
+        updated = self.conn.execute(
+            "UPDATE OR IGNORE engagements SET user_id = ?, post_id = ? "
+            "WHERE engagement_id = ? AND user_id IS NULL",
+            (uid, post, row["engagement_id"]),
+        )
+        if not updated.rowcount:
+            # Another export already recorded the same event with the resolved ID.
+            if self._remember_handle(uid, row["username"], kind, post, row["source"]):
+                self.conn.execute(
+                    "DELETE FROM engagements WHERE engagement_id = ? AND user_id IS NULL",
+                    (row["engagement_id"],),
+                )
+
+    def _remember_handle(self, uid: str, username: str, kind: str, post: str, source: str) -> bool:
+        """Keep the original handle when a second export supplied only the ID."""
+        return bool(
+            self.conn.execute(
+                "UPDATE engagements SET username = COALESCE(username, ?) "
+                "WHERE user_id = ? AND kind = ? AND post_id = ? AND source = ?",
+                (username, uid, kind, post, source),
+            ).rowcount
+        )
+
     def add_engagement(
         self,
         kind: str,
@@ -590,12 +708,25 @@ class Store:
         occurred_at: str | None = None,
         source: str = "",
     ) -> bool:
-        if user_id is None and username:
-            acct = self.account_by_username(username)
-            user_id = acct["user_id"] if acct else None
+        username = username.lstrip("@").lower() if username else None
+        if username and user_id is None:
+            user_id = self.engagement_recipient(kind, username, post_id, occurred_at, source)
         if user_id is None and not username:
             return False
-        username = username.lstrip("@").lower() if username else None
+        # A direct library call may provide an ID before a full profile import.
+        # Resolve only the matching event, never unrelated events for the handle.
+        if user_id is not None:
+            pending = self.conn.execute(
+                "SELECT * FROM engagements WHERE user_id IS NULL AND username = "
+                "COALESCE(?, (SELECT lower(username) FROM accounts WHERE user_id = ?)) "
+                "AND kind = ? AND source = ? "
+                "AND post_id = COALESCE(?, kind || ':' || username || ':' || ?)",
+                (username, user_id, kind, source, post_id or None, str(occurred_at)),
+            ).fetchone()
+            if pending and (username or self.account_by_username(pending["username"])):
+                self._bind_engagement(pending, user_id)
+                return False
+        post = str(post_id) if post_id else f"{kind}:{user_id or username}:{occurred_at}"
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO engagements"
             "(user_id, username, kind, post_id, occurred_at, source)"
@@ -604,11 +735,13 @@ class Store:
                 str(user_id) if user_id is not None else None,
                 username,
                 kind,
-                str(post_id) if post_id else f"{kind}:{user_id or username}:{occurred_at}",
+                post,
                 occurred_at,
                 source,
             ),
         )
+        if not cur.rowcount and username and user_id is not None:
+            self._remember_handle(user_id, username, kind, post, source)
         return cur.rowcount > 0
 
     def engagements(self) -> list[dict[str, Any]]:
@@ -851,8 +984,9 @@ class Store:
     def queue_list(self, status: str | None = "pending") -> list[dict[str, Any]]:
         selected = status if status not in (None, "all") else None
         rows = self.conn.execute(
-            "SELECT q.*, lower(a.username) AS current_handle FROM unfollow_queue q "
-            "LEFT JOIN accounts a ON a.user_id = q.user_id "
+            "SELECT q.*, lower(a.username) AS current_handle, r.reservation_id, r.expires_at "
+            "FROM unfollow_queue q LEFT JOIN accounts a ON a.user_id = q.user_id "
+            "LEFT JOIN queue_reservations r ON r.user_id = q.user_id "
             "WHERE (? IS NULL OR q.status = ?) ORDER BY q.added_at, q.user_id",
             (selected, selected),
         )
@@ -886,11 +1020,25 @@ class Store:
             )
         )
 
-    def reserve_accounts(self, ids: Iterable[str], expires_at: str) -> None:
+    def reserve_accounts(self, ids: Iterable[str], expires_at: str) -> str:
+        reservation_id = uuid4().hex
+        ids = list(ids)
         self.conn.executemany(
-            "INSERT OR REPLACE INTO queue_reservations(user_id, expires_at) VALUES (?, ?)",
-            [(uid, expires_at) for uid in ids],
+            "UPDATE unfollow_queue SET reservation_count = reservation_count + 1 WHERE user_id = ?",
+            [(uid,) for uid in ids],
         )
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO queue_reservations(user_id, expires_at, reservation_id) "
+            "VALUES (?, ?, ?)",
+            [(uid, expires_at, reservation_id) for uid in ids],
+        )
+        return reservation_id
+
+    def reservation_id(self, uid: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT reservation_id FROM queue_reservations WHERE user_id = ?", (uid,)
+        ).fetchone()
+        return row[0] if row else None
 
     def queue_add_event(
         self,
@@ -906,6 +1054,25 @@ class Store:
             "VALUES(?, ?, ?, ?, ?)",
             (event_type, user_id, handle, occurred_at or utcnow(), detail),
         )
+
+    def budget_events(self, event_type: str, since: str | None = None) -> list[dict[str, Any]]:
+        """Read only recent events, or the latest time including ties for a cooldown."""
+        # Compare absolute times so offsets do not break chronological ordering.
+        # Include the boundary for exact checks in Python and retain legacy time
+        # formats that SQLite cannot parse.
+        cutoff = (
+            "julianday(?)"
+            if since is not None
+            else f"(SELECT MAX({EVENT_TIME_SQL}) FROM unfollow_events WHERE event_type = ?)"
+        )
+        rows = self.conn.execute(
+            "SELECT occurred_at, detail FROM unfollow_events WHERE event_type = ? "
+            f"AND {EVENT_TIME_SQL} >= {cutoff} UNION ALL "
+            "SELECT occurred_at, detail FROM unfollow_events WHERE event_type = ? "
+            f"AND {EVENT_TIME_SQL} IS NULL",
+            (event_type, since if since is not None else event_type, event_type),
+        )
+        return [dict(r) for r in rows]
 
     def queue_events(self, event_type: str | None = None) -> list[dict[str, Any]]:
         if event_type is None:

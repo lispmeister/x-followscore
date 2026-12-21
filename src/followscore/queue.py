@@ -111,8 +111,8 @@ def budget(store: Store, policy: dict[str, Any], now: datetime | None = None) ->
     now = _now(now)
     done_times = [
         t
-        for t in (parse_time(e["occurred_at"]) for e in store.queue_events("unfollowed"))
-        if t is not None
+        for e in store.budget_events("unfollowed", iso(now - WINDOW_60M))
+        if (t := parse_time(e["occurred_at"])) is not None
     ]
     leases = [datetime.fromisoformat(t) for t in store.active_reservations(iso(now)).values()]
     used_15, free_15 = _window_slots(done_times, now, WINDOW_15M, ex["max_per_15m"], leases)
@@ -123,7 +123,7 @@ def budget(store: Store, policy: dict[str, Any], now: datetime | None = None) ->
     backoff_until: datetime | None = None
     rl_events = [
         (t, e)
-        for e in store.queue_events("rate_limited")
+        for e in store.budget_events("rate_limited")
         if (t := parse_time(e["occurred_at"])) is not None
     ]
     last_rl: dict[str, Any] | None = None
@@ -203,7 +203,9 @@ def reserve_next(
     expires_at = None
     if rows:
         expires_at = iso(now + WINDOW_15M)
-        store.reserve_accounts([row["user_id"] for row in rows], expires_at)
+        reservation_id = store.reserve_accounts([row["user_id"] for row in rows], expires_at)
+        for row in rows:
+            row["reservation_id"] = reservation_id
     return status, rows, expires_at
 
 
@@ -225,11 +227,23 @@ def mark_done(
     row: dict[str, Any],
     *,
     record_decision: bool = True,
+    reservation_id: str | None = None,
     note: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any] | None:
     now = now or utcnow()
     uid = str(row["user_id"])
+    if not store.conn.in_transaction:
+        store.conn.execute("BEGIN IMMEDIATE")
+    current = store.queue_find(uid)
+    if not current or current["status"] != "pending":
+        return None
+    # Confirm a late action only if its batch has never been replaced. Legacy
+    # callers without an ID can still complete the first reservation.
+    supplied = reservation_id if reservation_id is not None else row.get("reservation_id")
+    expected = store.reservation_id(uid)
+    if supplied != expected and (supplied is not None or current["reservation_count"] > 1):
+        raise ValueError(f"Stale or missing reservation ID for {uid}. Check queue list.")
     real_uid = None if uid.startswith(UNRESOLVED_PREFIX) else uid
     if not store.queue_set_status(uid, "done", note=note, now=now):
         return None

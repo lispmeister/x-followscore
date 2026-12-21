@@ -57,6 +57,8 @@ uv run ruff check .
 uv run pytest -v
 ```
 
+The test suite includes small synthetic workloads. To measure import and scoring for 4,000 accounts and 20,000 posts, plus queue budget checks with 50,000 archived events, run `FOLLOWSCORE_BENCHMARK=1 uv run pytest -qs tests/test_scale.py`. Timings are informational. The tests check bucket counts and bound the database work per budget check.
+
 To put the `followscore` command on your `PATH` in its own isolated tool environment:
 
 ```bash
@@ -130,7 +132,11 @@ uv run followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 
 ### Upgrading an existing store
 
-Back up the private data directory before first use. Opening an older store migrates its engagement table automatically, preserving existing events and allowing multiple recipients per post. Re-ingest the original exports to recover dropped recipients, missing known identities and unresolved references. Import complete following snapshots, including all pages. Use an explicit JSON `[]` for a genuinely empty list. A failed CLI ingest rolls back all files in that invocation. Library callers should use `with Store(path) as store` or commit successful writes explicitly.
+Back up the private data directory before first use. Opening an older store automatically upgrades it to schema version 5 in one transaction. If an upgrade is interrupted, reopen the store to retry. Newer schemas are rejected. Existing reservations keep their expiry.
+
+The upgrade matches handle-only events to unique account IDs and merges duplicate records of the same event while preserving distinct recipients. Ambiguous handles stay unresolved. Run `followscore score` again after a repair. An export that only contains a handle cannot prove who owned it historically. Check original IDs when handles changed owners.
+
+Re-ingest the original exports to recover dropped recipients, missing known identities and unresolved references. Import complete following snapshots, including all pages. Use an explicit JSON `[]` for a genuinely empty list. A failed CLI ingest rolls back all files in that invocation. Library callers should use `with Store(path) as store` or commit successful writes explicitly.
 
 Older versions stored some suggestions as approved cuts and could save mock verdicts or misattribute engagement. The database alone cannot reliably distinguish these from valid history. Check older labels against the original exports before retraining. If necessary, reconstruct scoring data in a separate private directory and preserve the original queue and execution history. Recheck pending approvals against current IDs before use.
 
@@ -189,10 +195,10 @@ uv run followscore queue status --json
 # 3. Get the accounts allowed right now (at most min(limit, allowed_now))
 uv run followscore queue next --limit 30 --json
 
-# 4. After each confirmed unfollow in the browser, mark it done.
-#    By default this also logs a `cut` decision so the model learns from it.
-uv run followscore queue done @example_noise --json
-uv run followscore queue done @example_dormant --no-decide --json  # skip the cut decision
+# 4. Set RESERVATION_ID to the reservation_id returned by queue next.
+#    After each confirmed unfollow in the browser, mark it done.
+#    By default this also logs a cut decision. Add --no-decide to skip it.
+uv run followscore queue done @example_noise --reservation-id "$RESERVATION_ID" --json
 
 # If X rate-limits, shows an error toast, or asks for a challenge: record it and stop
 uv run followscore queue rate-limit --detail "rate limit toast" --json
@@ -206,7 +212,8 @@ uv run followscore queue list --status pending --json    # pending | done | skip
 
 - `queue status` reports `pending`, `done`, unfollows in the last 15 and 60 minutes, `allowed_now`, `backoff_active`, and `next_available_at` when throttled or backed off.
 - `queue next` atomically reserves up to `min(limit, allowed_now)` targets and their rolling-window slots for **15 minutes**. Its `allowed_now` is the allowance before this batch. Another call excludes reserved accounts and subtracts those slots. `queue status` reports the outstanding `reserved` count. Use `queue list` for a read-only inspection.
-- Finish before `reserved_until`. After expiry, discard the stale batch and request a new one. `queue done` replaces a reservation with an event. `queue remove` releases it. If logging fails after a confirmed browser action, stop and reconcile with `queue done` by ID before continuing. Never repeat the browser action just because logging failed.
+- Pass the batch's `reservation_id` to `queue done --reservation-id`. It is required once an account has been reserved more than once. Complete targets from different batches separately. A mismatched ID rolls back the entire completion command.
+- Finish before `reserved_until`. After expiry, discard unfinished work and request a new batch. `queue done` replaces a reservation with an event. `queue remove` releases it. If logging fails after a confirmed browser action, stop and reconcile by account ID. The original reservation ID can still log a confirmed action after expiry until it is replaced. If it was replaced, check `queue list --json` and coordinate with the current worker before reconciling. Never repeat a confirmed browser action.
 - Approvals follow account IDs across renames. Use `@` for an all-digit handle and bare digits for an ID. A CSV can contain a handle or ID column, or both if verified against the same account. Each target cell represents one identifier. Handle-only entries without a resolved ID, ambiguous profiles and accounts missing from the current snapshot are held out of dispatch. Verify the current profile and approval before re-adding by ID.
 - Only enqueue accounts the user has explicitly approved. Enqueueing is not approval by itself.
 

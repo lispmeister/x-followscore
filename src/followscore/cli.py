@@ -673,15 +673,22 @@ def cmd_queue(args: argparse.Namespace) -> int:
             return 0
 
         if action == "list":
-            rows = [public_row(r) for r in store.queue_list(args.status)]
-            reservations = store.active_reservations(utcnow())
-            for row in rows:
-                row["reserved_until"] = reservations.get(row["user_id"])
+            now = utcnow()
+            rows = []
+            for item in store.queue_list(args.status):
+                row = public_row(item)
+                expiry = item["expires_at"]
+                row["reserved_until"] = expiry if expiry and expiry > now else None
+                row["reservation_id"] = item["reservation_id"]
+                rows.append(row)
             payload = {"status": args.status, "count": len(rows), "items": rows}
             _emit(
                 payload,
                 as_json,
-                [f"{_label(r)}\t{r['status']}\t{r['added_at']}" for r in rows]
+                [
+                    f"{_label(r)}\t{r['status']}\t{r['added_at']}\t{r['reservation_id'] or '-'}"
+                    for r in rows
+                ]
                 or [f"no {args.status} queue items"],
             )
             return 0
@@ -710,6 +717,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             store.commit()
             payload = {
                 "reserved_until": expires_at,
+                "reservation_id": rows[0]["reservation_id"] if rows else None,
                 "already_reserved": b["reserved"],
                 "accounts": rows,
                 "count": len(rows),
@@ -722,7 +730,9 @@ def cmd_queue(args: argparse.Namespace) -> int:
             }
             lines = [f"{_label(r)}" for r in rows]
             if expires_at:
-                lines.append(f"reserved until {expires_at}")
+                lines.append(
+                    f"reserved until {expires_at} (reservation ID {payload['reservation_id']})"
+                )
             if not rows:
                 lines.append(
                     f"nothing to unfollow now (allowed_now={b['allowed_now']}, "
@@ -748,7 +758,12 @@ def cmd_queue(args: argparse.Namespace) -> int:
                     not_pending.append({"input": target, "status": row["status"]})
                     continue
                 completed = mark_done(
-                    store, row, record_decision=not args.no_decide, note=args.note, now=now
+                    store,
+                    row,
+                    reservation_id=args.reservation_id,
+                    record_decision=not args.no_decide,
+                    note=args.note,
+                    now=now,
                 )
                 if completed:
                     done.append(completed)
@@ -1151,6 +1166,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-decide", action="store_true", help="do not record a cut decision for these accounts"
     )
     qd.add_argument("--note", help="optional note")
+    qd.add_argument("--reservation-id", help="batch ID from queue next, required after reissue")
     qd.add_argument("--json", action="store_true", help="structured JSON output")
     qr = qsub.add_parser(
         "rate-limit", help="record that X rate-limited or errored; starts the backoff cooldown"

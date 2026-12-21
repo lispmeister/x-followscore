@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Replaying handle-only engagements after resolving an ID no longer creates duplicate
+  recipients or transfers a recorded event to a later owner of the handle.
+- Queue completion rejects stale reservation IDs. Pass the ID from `queue next` to
+  `queue done --reservation-id` when a reservation is reissued. Budget checks use
+  an index to skip archived events.
+- Schema version 5 upgrades run in a single transaction, repair duplicate engagements
+  and preserve active reservations. This release refuses to modify newer schemas.
 - Queue approvals keep account IDs across handle changes and parse complete CSV records.
   Concurrent callers reserve distinct accounts and capacity for 15 minutes. Completion
   logs, decisions and status changes commit together.

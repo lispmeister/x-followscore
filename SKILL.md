@@ -114,9 +114,9 @@ uv run followscore queue next --limit 30 --json
 
 3. If `allowed_now` is 0, wait until `wait_until` before the next round. The returned accounts and budget are reserved for 15 minutes. Check the ID and current handle, discard expired batches and request a fresh batch. Use `queue list` for read-only inspection. If logging fails after a confirmed action, stop and reconcile by ID with `queue done` before resuming.
 4. In the signed-in browser, unfollow each returned account directly from `x.com/<your-handle>/following`, waiting a random `min_delay_seconds` to `max_delay_seconds` (4–12 s by default) between unfollows. Never use X's internal API or copied cookies.
-5. After each confirmed unfollow:
+5. After each confirmed unfollow, use the account's `user_id` and the batch's `reservation_id` from `queue next` as `$USER_ID` and `$RESERVATION_ID`. Reissued batches require the reservation ID. If the ID is stale, stop and reconcile with the current worker before continuing. Never repeat a confirmed action.
    ```bash
-   uv run followscore queue done @bob --json
+   uv run followscore queue done "$USER_ID" --reservation-id "$RESERVATION_ID" --json
    ```
    (`queue done` also logs a `cut` decision unless `--no-decide` is passed.)
 6. If X rate-limits, shows an error toast, or presents a challenge, stop at once, tell the user, and record it:

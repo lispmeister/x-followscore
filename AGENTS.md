@@ -97,6 +97,7 @@ Rules for any agent executing unfollows:
 5. **Look human.** Randomize delays between `min_delay_seconds: 4` and `max_delay_seconds: 12`, and vary round sizes and start times.
 6. **On any throttle or error, stop immediately** and run `followscore queue rate-limit --detail "<what X showed>"`, tell the user X blocked or rate-limited the work, and back off for `rate_limit_backoff_minutes: 180`.
 7. **Respect reservations and IDs.** `queue next` reserves accounts and capacity for 15 minutes. Use `queue list` to inspect. Discard expired batches and request a new one. Confirm each ID against its current handle. An all-digit handle needs the `@` prefix. Reconcile any failed completion log by ID before resuming, without repeating a confirmed action.
+8. **Keep the batch ID.** Pass the `reservation_id` returned by `queue next` to `queue done --reservation-id` for each confirmed action. Reissued reservations require the current ID. Stop and reconcile a mismatch with the current worker before resuming.
 
 ## Environment & Tooling (uv)
 
