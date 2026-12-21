@@ -181,8 +181,11 @@ def test_queue_next_cli_limits_and_delays(
     assert out["allowed_now"] == 38
     assert out["wait_until"] is None
     assert out["min_delay_seconds"] == 4 and out["max_delay_seconds"] == 12
-    _, out = run(capsys, "queue", "next")
-    assert out["count"] == 3
+    assert out["reserved_until"]
+    _, rest = run(capsys, "queue", "next")
+    assert rest["count"] == 1
+    assert rest["allowed_now"] == 36
+    assert rest["accounts"][0]["user_id"] not in {a["user_id"] for a in out["accounts"]}
 
 
 def test_queue_done_logs_cut_decision(

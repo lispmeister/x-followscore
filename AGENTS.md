@@ -33,6 +33,8 @@ Rules for any agent operating `followscore`:
 2. **Fill in post history before judging or recommending cuts.** After `score`, run `followscore needs-posts` (defaults: **Ask** and **Likely cut** accounts with fewer than 3 cached posts). Fetch recent authored posts for the returned accounts (e.g. 5–10 latest posts each), ingest them with `followscore ingest --account-posts <file>`, then re-run `followscore score`. Repeat until `needs-posts` returns nothing relevant or the posts cannot be retrieved.
 3. **The judge must see recent posts, not bios alone.** Before running `followscore judge-export` / in-session judging on uncertain or cut-candidate accounts, make sure their recent posts have been ingested. In judging, base topic and archetype calls on `recent_posts`; use the bio only as a weak hint.
 4. **Do not recommend or log a cut** for an account whose bucket rests on bio evidence alone while its recent posts are still missing. If posts genuinely cannot be fetched, flag the account as unresolved instead of cutting it.
+5. **Honor `needs_posts`.** Ask and Likely cut accounts with fewer than three posts, including locked accounts, are provisional. Leave them out of projected reductions and backfill. Rescore after imports or new known identities. Each new score starts a fresh review. `next-batch --include-reviewed` revisits earlier decisions in the same run.
+6. **Keep labels independent.** Skip unconfirmed `suggested` rows. Exclude current judge targets from calibration examples. Mock labels stay local to their score run. Train when `doctor --json` reports `ready_to_train: true`. Both current and fitted class counts must meet the configured minimum for scoring.
 
 ## Scoring Policy & Default Weights (Source of Truth)
 
@@ -58,6 +60,8 @@ The canonical defaults live in `src/followscore/config.py` (`DEFAULT_POLICY`) an
 - **A2 (strong):** `strong_saves: 5` or more deduplicated Readwise saves, OR any engagement in `strong_kinds` (`like`, `repost`, `reply`, `quote`, `dm`).
 - **A1 (moderate):** `moderate_saves: 1` to 4 deduplicated saves, OR weak engagement (`bookmark`, `mention`).
 - **A0 (none):** no saves and no engagements.
+
+An explicit `strong_kinds: []` treats every engagement as weak. The Readwise save thresholds still apply.
 
 ### Bucket Rules & Thresholds
 
@@ -92,6 +96,7 @@ Rules for any agent executing unfollows:
 4. **Browser UI only, from the Following list.** Unfollow on `x.com/<your-handle>/following` through the signed-in browser instead of loading each profile. Never use X's internal API, undocumented endpoints, or copied session cookies or tokens.
 5. **Look human.** Randomize delays between `min_delay_seconds: 4` and `max_delay_seconds: 12`, and vary round sizes and start times.
 6. **On any throttle or error, stop immediately** and run `followscore queue rate-limit --detail "<what X showed>"`, tell the user X blocked or rate-limited the work, and back off for `rate_limit_backoff_minutes: 180`.
+7. **Respect reservations and IDs.** `queue next` reserves accounts and capacity for 15 minutes. Use `queue list` to inspect. Discard expired batches and request a new one. Confirm each ID against its current handle. An all-digit handle needs the `@` prefix. Reconcile any failed completion log by ID before resuming, without repeating a confirmed action.
 
 ## Environment & Tooling (uv)
 

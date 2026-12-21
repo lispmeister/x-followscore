@@ -69,6 +69,8 @@ class LogisticModel:
     scaler: StandardScaler = field(default_factory=StandardScaler)
     coef_: np.ndarray | None = None
     intercept_: float = 0.0
+    training_counts: tuple[int, int] | None = None
+    metrics: dict[str, Any] = field(default_factory=dict)
 
     def fit(
         self,
@@ -103,6 +105,7 @@ class LogisticModel:
                 break
         self.intercept_ = float(theta[0])
         self.coef_ = theta[1:]
+        self.training_counts = (int((y == 1).sum()), int((y == 0).sum()))
         return self
 
     def predict_proba(self, x: np.ndarray) -> np.ndarray:
@@ -120,6 +123,8 @@ class LogisticModel:
     def to_dict(self) -> dict[str, Any]:
         return {
             "feature_names": self.feature_names,
+            "training_counts": self.training_counts,
+            "metrics": self.metrics,
             "l2": self.l2,
             "coef": None if self.coef_ is None else [float(c) for c in self.coef_],
             "intercept": self.intercept_,
@@ -130,6 +135,10 @@ class LogisticModel:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> LogisticModel:
         m = cls(feature_names=list(d["feature_names"]), l2=float(d.get("l2", 1.0)))
+        counts = d.get("training_counts")
+        if isinstance(counts, (list, tuple)) and len(counts) == 2:
+            m.training_counts = (int(counts[0]), int(counts[1]))
+        m.metrics = d.get("metrics") or {}
         if d.get("coef") is not None:
             m.coef_ = np.asarray(d["coef"], dtype=float)
         m.intercept_ = float(d.get("intercept", 0.0))
@@ -208,8 +217,8 @@ def cross_validate(
     x: np.ndarray,
     y: np.ndarray,
     feature_names: list[str],
-    sample_weight: np.ndarray | None = None,
     *,
+    sample_weight: np.ndarray | None = None,
     l2: float = 1.0,
     folds: int = 5,
     seed: int = 7,

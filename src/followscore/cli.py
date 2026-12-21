@@ -14,6 +14,7 @@ contacts X or Readwise.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import shutil
 import sys
@@ -21,6 +22,7 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -33,7 +35,14 @@ from .config import (
     db_path,
     load_config,
 )
-from .features import build_features, model_feature_names, model_vector, training_rows
+from .features import (
+    build_features,
+    latest_decisions,
+    model_feature_names,
+    model_vector,
+    training_rows,
+)
+from .identity import handle_token, identifier
 from .ingest import (
     ingest_account_posts,
     ingest_activity,
@@ -59,8 +68,8 @@ from .judge import (
     select_few_shots,
 )
 from .model import LogisticModel, cross_validate
-from .policy import ASK, LIKELY_CUT, classify, following_count, plan_cuts
-from .queue import budget, mark_done, public_row, read_target_file, resolve_target
+from .policy import ASK, LIKELY_CUT, MIN_REVIEW_POSTS, classify, following_count, plan_cuts
+from .queue import budget, mark_done, public_row, read_target_file, reserve_next, resolve_target
 from .report import render_markdown, sort_scores, write_csv, write_markdown
 from .store import Store, utcnow
 
@@ -68,9 +77,8 @@ from .store import Store, utcnow
 def _open(args: argparse.Namespace) -> tuple[Path, Store, Config]:
     data = data_dir(args.data_dir)
     data.mkdir(parents=True, exist_ok=True)
-    store = Store(db_path(data))
     cfg = load_config(args.config_dir, data_override=args.data_dir)
-    return data, store, cfg
+    return data, Store(db_path(data)), cfg
 
 
 def _split_csv_args(values: list[str] | None) -> list[str]:
@@ -84,14 +92,13 @@ def _split_csv_args(values: list[str] | None) -> list[str]:
 
 
 def _resolve_user_id(store: Store, handle_or_id: str) -> tuple[str | None, str | None]:
-    clean = handle_or_id.strip().lstrip("@")
-    if not clean:
-        return None, None
-    if clean.isdigit():
-        acct = store.get_account(clean)
-        return clean, (acct["username"] if acct else None)
-    acct = store.account_by_username(clean)
-    return (acct["user_id"] if acct else None), clean.lower()
+    uid, handle = identifier(handle_or_id)
+    if uid:
+        acct = store.get_account(uid)
+        return uid, (acct["username"] if acct else None)
+    assert handle is not None
+    acct = store.account_by_username(handle)
+    return (acct["user_id"] if acct else None), handle
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -166,6 +173,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         if args.live_following is not None:
             set_live_following(store, args.live_following, args.live_fetched_at)
             out["live_following"] = args.live_following
+        if out:
+            store.invalidate_scores()
         out["tables"] = store.table_counts()
     print(json.dumps(out, indent=2))
     return 0
@@ -191,8 +200,9 @@ def cmd_train(args: argparse.Namespace) -> int:
     folds = int(cfg.policy_get("model", "folds"))
     seed = int(cfg.policy_get("model", "seed"))
     min_per_class = int(cfg.policy_get("model", "min_labels_per_class", default=10))
-    metrics = cross_validate(x, y, w, l2=l2, folds=folds, seed=seed)
+    metrics = cross_validate(x, y, names, sample_weight=w, l2=l2, folds=folds, seed=seed)
     model = LogisticModel(feature_names=names, l2=l2).fit(x, y, w)
+    model.metrics = {k: v for k, v in metrics.items() if k not in {"oof", "calibration"}}
     model_path = data / "model.json"
     model.save(model_path)
     metrics_path = data / "train_metrics.json"
@@ -202,38 +212,43 @@ def cmd_train(args: argparse.Namespace) -> int:
         "labels": info,
         "metrics": metrics,
         "cold_start_recommended": cold_start_recommended,
-        "top_weights": [
-            {"feature": n, "weight": round(v, 4)} for n, v in model.weights()[:10]
-        ],
+        "top_weights": [{"feature": n, "weight": round(v, 4)} for n, v in model.weights()[:10]],
     }
     metrics_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
     return 0
 
 
+def _active_model(data: Path, cfg: Config, store: Store) -> tuple[LogisticModel | None, str | None]:
+    path = data / "model.json"
+    if not path.is_file():
+        return None, "model.json is missing"
+    model = LogisticModel.load(path)
+    if model.feature_names != model_feature_names(cfg):
+        return None, "model.json feature schema differs from current config"
+    minimum = int(cfg.policy_get("model", "min_labels_per_class"))
+    if not model.training_counts or min(model.training_counts) < minimum:
+        return None, f"model lacks evidence of {minimum} training labels per class"
+    labels = Counter(d["decision"] for d in latest_decisions(store).values())
+    if min(labels["keep"], labels["cut"] + labels["approved_cut"]) < minimum:
+        return None, f"fewer than {minimum} current labels per class"
+    return model, None
+
+
 def cmd_score(args: argparse.Namespace) -> int:
     data, store, cfg = _open(args)
-    run_id = args.run_id or datetime.now(UTC).strftime("run-%Y%m%dT%H%M%SZ")
-    model_path = data / "model.json"
-    model: LogisticModel | None = None
-    cold_start = False
-
-    if args.no_model or not model_path.is_file():
-        cold_start = True
-    else:
-        loaded = LogisticModel.load(model_path)
-        expected_names = model_feature_names(cfg)
-        if loaded.feature_names != expected_names:
+    run_id = args.run_id or datetime.now(UTC).strftime("run-%Y%m%dT%H%M%SZ-") + uuid4().hex[:12]
+    with store:
+        store.conn.execute("BEGIN IMMEDIATE")
+        if Path(run_id).name != run_id or store.has_run(run_id):
+            raise ValueError("Choose a new run ID without path separators.")
+        model, reason = (None, None) if args.no_model else _active_model(data, cfg, store)
+        cold_start = model is None
+        if reason and (data / "model.json").is_file():
             print(
-                "Warning: model.json feature schema differs from current config; "
-                "running in cold-start mode (re-run 'followscore train' to update model).",
+                f"Warning: {reason}. Using cold-start mode. Run 'followscore train'.",
                 file=sys.stderr,
             )
-            cold_start = True
-        else:
-            model = loaded
-
-    with store:
         feats = build_features(store, cfg)
         # Load previously imported judge labels as baseline, then overlay --judge / --judge-labels.
         judge_out: dict[str, dict[str, Any]] = store.judge_labels()
@@ -241,20 +256,17 @@ def cmd_score(args: argparse.Namespace) -> int:
             all_feats = build_features(
                 store, cfg, account_ids=store.ever_followed_ids() | set(feats)
             )
-            shots = select_few_shots(all_feats)
+            shots = select_few_shots({k: f for k, f in all_feats.items() if k not in feats})
             prompt = build_rubric_prompt(
                 feats.values(), [g.name for g in cfg.pillars], few_shots=shots
             )
             mock_out = run_judge(MockJudge(), feats.values(), prompt)
-            for uid, lab in mock_out.items():
-                judge_out[uid] = lab
-                store.save_judge_label(uid, run_id, lab, lab.get("reason"))
+            judge_out.update(mock_out)
         elif args.judge_labels:
             parsed = parse_judge_response(Path(args.judge_labels).read_text(encoding="utf-8"))
-            by_handle = {f.username.lower(): uid for uid, f in feats.items() if f.username}
             for key, lab in parsed.items():
-                uid = key if key in feats else by_handle.get(key.lstrip("@").lower())
-                if uid:
+                uid, _ = _resolve_user_id(store, key)
+                if uid in feats:
                     judge_out[uid] = lab
                     store.save_judge_label(uid, run_id, lab, lab.get("reason"))
 
@@ -271,13 +283,22 @@ def cmd_score(args: argparse.Namespace) -> int:
         for uid, f in feats.items():
             v = classify(f, cfg, keep_prob=probs[uid], judge=judge_out.get(uid))
             verdicts[uid] = v
-            store.save_score(run_id, uid, f.to_dict(), v.keep_prob, v.bucket, v.reason)
-        store.set_meta("latest_run_id", run_id)
-        store.set_meta("latest_run_cold_start", "1" if cold_start else "0")
-        plan = plan_cuts(
-            verdicts, store, cfg, {u: p for u, p in probs.items() if p is not None}
+            details = f.to_dict()
+            details["needs_posts"] = "needs_posts" in v.flags
+            store.save_score(run_id, uid, details, v.keep_prob, v.bucket, v.reason)
+        plan = plan_cuts(verdicts, store, cfg, {u: p for u, p in probs.items() if p is not None})
+        snapshot = store.latest_snapshot()
+        store.save_run(
+            run_id,
+            {
+                "snapshot_id": snapshot["snapshot_id"] if snapshot else None,
+                "plan": plan,
+                "cold_start": cold_start,
+                "metrics": model.metrics if model else None,
+                "ask_batch_size": int(cfg.policy_get("buckets", "ask_batch_size")),
+                "mock": args.judge == "mock",
+            },
         )
-        store.commit()
 
     counts: dict[str, int] = {}
     for v in verdicts.values():
@@ -292,6 +313,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             "following_count": plan["following_count"],
             "source": plan["following_count_source"],
             "target_following": plan["target_following"],
+            "unresolved": len(plan["unresolved"]),
             "confident_cuts": len(plan["confident_cuts"]),
             "backfill_cuts": len(plan["backfill_cuts"]),
             "projected_following": plan["projected_following"],
@@ -302,35 +324,28 @@ def cmd_score(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    data, store, cfg = _open(args)
+    data, store, _ = _open(args)
     with store:
         run_id = args.run_id or store.latest_run_id()
         if not run_id:
             print("No scored run found. Run 'followscore score' first.", file=sys.stderr)
             return 2
+        if Path(run_id).name != run_id:
+            raise ValueError("Invalid run ID.")
         scores = store.scores(run_id)
-        cold_start = store.get_meta("latest_run_cold_start") == "1"
-        from .policy import Verdict
-
-        verdicts = {
-            s["user_id"]: Verdict(s["user_id"], s["bucket"], s["reason"], s["keep_prob"])
-            for s in scores
-        }
-        plan = plan_cuts(verdicts, store, cfg)
-    metrics_path = data / "train_metrics.json"
-    metrics = (
-        json.loads(metrics_path.read_text(encoding="utf-8")).get("metrics")
-        if metrics_path.is_file()
-        else None
-    )
+        metadata = store.run_metadata(run_id) or {}
+        if not scores and not metadata:
+            raise ValueError("Unknown score run.")
+        cold_start = metadata.get("cold_start")
     out_dir = Path(args.out) if args.out else data / "reports"
     md_path = write_markdown(
         render_markdown(
             scores,
-            plan,
+            metadata.get("plan"),
             run_id,
-            metrics=metrics,
-            ask_batch_size=int(cfg.policy_get("buckets", "ask_batch_size")),
+            metrics=metadata.get("metrics"),
+            ask_batch_size=metadata.get("ask_batch_size", 20),
+            mock=metadata.get("mock", False),
             cold_start=cold_start,
         ),
         out_dir / f"{run_id}.md",
@@ -399,9 +414,8 @@ def cmd_needs_posts(args: argparse.Namespace) -> int:
             continue
         f = s["features"]
         prob = s["keep_prob"]
-        reason = (
-            f"{cached} cached post(s) (< {min_posts}); {s['bucket']}"
-            + (f" (p={prob:.2f})" if prob is not None else " (cold-start)")
+        reason = f"{cached} cached post(s) (< {min_posts}); {s['bucket']}" + (
+            f" (p={prob:.2f})" if prob is not None else " (cold-start)"
         )
         candidates.append(
             {
@@ -451,17 +465,18 @@ def cmd_judge_export(args: argparse.Namespace) -> int:
         run_id = args.run_id or store.latest_run_id()
         feats = build_features(store, cfg)
         all_feats = build_features(store, cfg, account_ids=store.ever_followed_ids() | set(feats))
-        shots = select_few_shots(all_feats)
         if run_id:
             scores = store.scores(run_id)
             selected_scores = [s for s in scores if s["bucket"] in wanted_buckets]
             selected_scores.sort(
                 key=lambda s: abs((s["keep_prob"] if s["keep_prob"] is not None else 0.5) - 0.5)
             )
-            uids = [s["user_id"] for s in selected_scores if s["user_id"] in feats][:limit]
+            uids = [s["user_id"] for s in selected_scores if s["user_id"] in feats]
         else:
-            uids = sorted(feats)[:limit]
-        accounts = [feats[u] for u in uids]
+            uids = sorted(feats)
+        accounts = [feats[u] for u in uids if feats[u].recent_posts][:limit]
+        targets = {a.user_id for a in accounts}
+        shots = select_few_shots({k: f for k, f in all_feats.items() if k not in targets})
 
     pillars = [g.name for g in cfg.pillars]
     if args.format == "json":
@@ -496,12 +511,12 @@ def cmd_judge_export(args: argparse.Namespace) -> int:
 
 
 def cmd_judge_import(args: argparse.Namespace) -> int:
-    _, store, _ = _open(args)
     if not args.path or args.path == "-":
         raw = sys.stdin.read()
     else:
         raw = Path(args.path).read_text(encoding="utf-8")
     parsed = parse_judge_response(raw)
+    _, store, _ = _open(args)
     imported = 0
     unresolved: list[str] = []
     with store:
@@ -513,7 +528,8 @@ def cmd_judge_import(args: argparse.Namespace) -> int:
                 continue
             store.save_judge_label(uid, run_id, lab, lab.get("reason"))
             imported += 1
-        store.commit()
+        if imported:
+            store.invalidate_scores()
     print(
         json.dumps(
             {"run_id": run_id, "imported": imported, "unresolved": unresolved},
@@ -524,7 +540,6 @@ def cmd_judge_import(args: argparse.Namespace) -> int:
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
-    _, store, _ = _open(args)
     now_iso = utcnow()
     wave = args.wave or datetime.now(UTC).strftime("%Y-%m-%d")
     note = args.note
@@ -559,12 +574,14 @@ def cmd_decide(args: argparse.Namespace) -> int:
         elif isinstance(payload, list):
             for entry in payload:
                 if isinstance(entry, dict):
-                    h = entry.get("handle") or entry.get("username") or entry.get("user_id")
+                    name = entry.get("handle") or entry.get("username")
+                    h = entry.get("user_id") or (handle_token(name) if name else None)
                     dec = entry.get("decision")
                     if h and dec:
                         items.append((str(h), str(dec), entry.get("note") or note))
 
     counts: Counter[str] = Counter()
+    _, store, _ = _open(args)
     with store:
         kept_items = []
         for item in items:
@@ -585,6 +602,10 @@ def cmd_decide(args: argparse.Namespace) -> int:
                 note=item_note,
             )
             counts[decision] += 1
+            if decision == "known_identity":
+                store.invalidate_scores()
+            elif uid and decision in {"keep", "cut", "approved_cut"}:
+                store.mark_reviewed(uid)
         store.commit()
     result: dict[str, Any] = {"recorded": dict(counts), "total": sum(counts.values())}
     if ignored_legacy:
@@ -597,15 +618,15 @@ def cmd_decide(args: argparse.Namespace) -> int:
     return 0
 
 
-def _queue_targets(args: argparse.Namespace) -> list[str]:
+def _queue_targets(args: argparse.Namespace, store: Store) -> list[str]:
     values = _split_csv_args(getattr(args, "targets", None))
     if getattr(args, "from_file", None):
-        values.extend(read_target_file(args.from_file))
-    seen: set[str] = set()
+        values.extend(read_target_file(args.from_file, store))
+    seen: set[tuple[str | None, str | None]] = set()
     out: list[str] = []
     for v in values:
-        k = v.lstrip("@").lower()
-        if k and k not in seen:
+        k = identifier(v)
+        if k not in seen:
             seen.add(k)
             out.append(v)
     return out
@@ -630,17 +651,16 @@ def cmd_queue(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     with store:
         if action == "add":
+            store.conn.execute("BEGIN IMMEDIATE")
             counts: Counter[str] = Counter()
             items = []
-            for target in _queue_targets(args):
+            for target in _queue_targets(args, store):
                 key, handle = resolve_target(store, target)
                 if key is None:
                     continue
-                result = store.queue_add(
-                    key, handle, note=args.note, approved_by=args.approved_by
-                )
+                result = store.queue_add(key, handle, note=args.note, approved_by=args.approved_by)
                 counts[result] += 1
-                items.append({"input": target, "handle": handle, "result": result})
+                items.append({"input": target, "user_id": key, "handle": handle, "result": result})
             store.commit()
             payload = {"queued": dict(counts), "total": len(items), "items": items}
             payload["status"] = budget(store, cfg.policy)
@@ -654,6 +674,9 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
         if action == "list":
             rows = [public_row(r) for r in store.queue_list(args.status)]
+            reservations = store.active_reservations(utcnow())
+            for row in rows:
+                row["reserved_until"] = reservations.get(row["user_id"])
             payload = {"status": args.status, "count": len(rows), "items": rows}
             _emit(
                 payload,
@@ -670,6 +693,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 as_json,
                 [
                     f"pending: {payload['pending']}  done: {payload['done']}",
+                    f"reserved: {payload['reserved']}",
                     f"unfollowed last 15m: {payload['unfollowed_last_15m']}"
                     f" / {payload['limits']['max_per_15m']}",
                     f"unfollowed last 60m: {payload['unfollowed_last_60m']}"
@@ -682,10 +706,11 @@ def cmd_queue(args: argparse.Namespace) -> int:
             return 0
 
         if action == "next":
-            b = budget(store, cfg.policy)
-            n = b["allowed_now"] if args.limit is None else min(int(args.limit), b["allowed_now"])
-            rows = [public_row(r) for r in store.queue_list("pending")[: max(0, n)]]
+            b, rows, expires_at = reserve_next(store, cfg.policy, args.limit)
+            store.commit()
             payload = {
+                "reserved_until": expires_at,
+                "already_reserved": b["reserved"],
                 "accounts": rows,
                 "count": len(rows),
                 "allowed_now": b["allowed_now"],
@@ -696,6 +721,8 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 "max_delay_seconds": b["limits"]["max_delay_seconds"],
             }
             lines = [f"{_label(r)}" for r in rows]
+            if expires_at:
+                lines.append(f"reserved until {expires_at}")
             if not rows:
                 lines.append(
                     f"nothing to unfollow now (allowed_now={b['allowed_now']}, "
@@ -711,7 +738,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
         if action == "done":
             now = utcnow()
             done, missing, not_pending = [], [], []
-            for target in _queue_targets(args):
+            for target in _queue_targets(args, store):
                 key, _ = resolve_target(store, target)
                 row = store.queue_find(key) if key else None
                 if row is None:
@@ -720,15 +747,14 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 if row["status"] != "pending":
                     not_pending.append({"input": target, "status": row["status"]})
                     continue
-                done.append(
-                    mark_done(
-                        store,
-                        row,
-                        record_decision=not args.no_decide,
-                        note=args.note,
-                        now=now,
-                    )
+                completed = mark_done(
+                    store, row, record_decision=not args.no_decide, note=args.note, now=now
                 )
+                if completed:
+                    done.append(completed)
+                else:
+                    latest = store.queue_find(row["user_id"])
+                    not_pending.append({"input": target, "status": latest["status"]})
             store.commit()
             payload = {
                 "done": done,
@@ -767,13 +793,20 @@ def cmd_queue(args: argparse.Namespace) -> int:
         if action == "remove":
             now = utcnow()
             removed, missing = [], []
-            for target in _queue_targets(args):
+            for target in _queue_targets(args, store):
                 key, _ = resolve_target(store, target)
                 row = store.queue_find(key) if key else None
+                # A formerly unknown handle can now have an ID. Cancellation
+                # by that handle must still reach a held, unresolved approval.
+                _, handle = identifier(target)
+                if handle and (row is None or row["status"] != "pending"):
+                    row = store.queue_find("handle:" + handle)
                 if row is None or row["status"] != "pending":
                     missing.append(target)
                     continue
-                store.queue_set_status(row["user_id"], "removed", note=args.note, now=now)
+                if not store.queue_set_status(row["user_id"], "removed", note=args.note, now=now):
+                    missing.append(target)
+                    continue
                 removed.append(public_row({**row, "status": "removed", "updated_at": now}))
             store.commit()
             payload = {
@@ -785,8 +818,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
             _emit(
                 payload,
                 as_json,
-                [f"removed: {_label(r)}" for r in removed]
-                + [f"not pending: {m}" for m in missing],
+                [f"removed: {_label(r)}" for r in removed] + [f"not pending: {m}" for m in missing],
             )
             return 0 if not missing else 1
 
@@ -803,7 +835,10 @@ def cmd_next_batch(args: argparse.Namespace) -> int:
         if not run_id:
             print("No scored run found. Run 'followscore score' first.", file=sys.stderr)
             return 2
-        scores = store.scores(run_id)
+        if store.get_meta("scores_stale") == "1" and run_id == store.latest_run_id():
+            raise ValueError("Scores are out of date. Run 'followscore score' first.")
+        reviewed = set() if args.include_reviewed else store.reviewed_ids(run_id)
+        scores = [row for row in store.scores(run_id) if row["user_id"] not in reviewed]
 
     ordered: list[dict[str, Any]] = []
     for bucket in wanted:
@@ -816,6 +851,8 @@ def cmd_next_batch(args: argparse.Namespace) -> int:
             sub = sort_scores(sub)
         ordered.extend(sub)
 
+    # Unresolved accounts remain visible for lookup, after evidence-backed rows.
+    ordered.sort(key=lambda s: s["features"].get("needs_posts", False))
     batch = []
     for s in ordered[:limit]:
         f = s["features"]
@@ -831,6 +868,7 @@ def cmd_next_batch(args: argparse.Namespace) -> int:
                 "affinity": f.get("affinity", "A0"),
                 "readwise_saves": f.get("readwise_saves", 0),
                 "cached_posts": f.get("cached_post_count", 0),
+                "needs_posts": f.get("needs_posts", False),
                 "top_pillars": top,
                 "protected": bool(f.get("protected", False)),
                 "reason": s["reason"],
@@ -844,8 +882,9 @@ def cmd_next_batch(args: argparse.Namespace) -> int:
         print(f"next-batch ({run_id}): {len(batch)} accounts")
         for a in batch:
             prob = f"{a['keep_prob']:.2f}" if a["keep_prob"] is not None else "n/a"
+            label = "Unresolved" if a["needs_posts"] else a["bucket"]
             print(
-                f"  [{a['bucket']}] @{a['handle']} (p={prob}, {a['affinity']}, "
+                f"  [{label}] @{a['handle']} (p={prob}, {a['affinity']}, "
                 f"posts={a['cached_posts']}) - {a['reason']}"
             )
     return 0
@@ -857,11 +896,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     min_per_class = int(cfg.policy_get("model", "min_labels_per_class", default=10))
     warnings: list[str] = []
 
-    using_example_config = cfg.resolved_config_dir is None
+    using_example_config = bool(cfg.example_files)
     if using_example_config:
         warnings.append(
-            "Using generic example config. Run 'followscore init' and edit "
-            f"{data / 'config' / 'interests.yaml'}."
+            f"Using generic defaults for {', '.join(cfg.example_files)}. "
+            f"Check private configuration in {cfg.resolved_config_dir or data / 'config'}."
         )
 
     with store:
@@ -877,6 +916,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         with_posts = sum(1 for uid in current_ids if posts_map.get(uid))
         total_posts = store.table_counts()["account_posts"]
         _, _, _, label_info = training_rows(store, cfg)
+        model, model_warning = _active_model(data, cfg, store)
         run_id = store.latest_run_id()
 
     snap_at = snap["taken_at"] if snap else None
@@ -901,10 +941,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "Run 'followscore needs-posts' and ingest recent posts for uncertain accounts."
         )
 
-    cold_start = (
-        label_info["positives"] < min_per_class or label_info["negatives"] < min_per_class
-    )
-    if cold_start:
+    ready_to_train = min(label_info["positives"], label_info["negatives"]) >= min_per_class
+    cold_start = model is None
+    if not ready_to_train:
         warnings.append(
             f"Cold-start mode: {label_info['positives']} keep / {label_info['negatives']} cut "
             f"labels (< {min_per_class} per class). 'followscore score' works in heuristic+judge "
@@ -912,10 +951,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     model_exists = (data / "model.json").is_file()
-    if not cold_start and not model_exists:
-        warnings.append(
-            "Enough labels to train, but model.json is missing. Run 'followscore train'."
-        )
+    if ready_to_train and model_warning:
+        warnings.append(f"{model_warning}. Run 'followscore train'.")
 
     report = {
         "version": __version__,
@@ -928,6 +965,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "interests_path": str(cfg.interests_path) if cfg.interests_path else None,
             "policy_path": str(cfg.policy_path) if cfg.policy_path else None,
             "using_example_config": using_example_config,
+            "example_files": cfg.example_files,
         },
         "following": {
             "count": count,
@@ -948,6 +986,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "min_labels_per_class": min_per_class,
         "cold_start": cold_start,
         "model_exists": model_exists,
+        "ready_to_train": ready_to_train,
         "latest_run_id": run_id,
         "warnings": warnings,
     }
@@ -1040,7 +1079,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     np_cmd.add_argument("--bucket", default="Ask,Likely cut", help="comma-separated buckets")
     np_cmd.add_argument("--limit", type=int, default=50)
-    np_cmd.add_argument("--min-posts", type=int, default=3)
+    np_cmd.add_argument("--min-posts", type=int, default=MIN_REVIEW_POSTS)
     np_cmd.add_argument("--run-id")
     np_cmd.add_argument("--json", action="store_true", help="structured JSON output")
 
@@ -1078,6 +1117,9 @@ def build_parser() -> argparse.ArgumentParser:
     nb.add_argument("--limit", type=int, default=20)
     nb.add_argument("--buckets", default="Likely cut,Ask", help="comma-separated buckets in order")
     nb.add_argument("--run-id")
+    nb.add_argument(
+        "--include-reviewed", action="store_true", help="include earlier decisions from this run"
+    )
     nb.add_argument("--json", action="store_true", help="structured JSON output")
 
     dr = sub.add_parser("doctor", help="preflight check of config, snapshots, coverage and model")
@@ -1140,7 +1182,11 @@ def main(argv: list[str] | None = None) -> int:
         "doctor": cmd_doctor,
         "queue": cmd_queue,
     }
-    return handlers[args.command](args)
+    try:
+        return handlers[args.command](args)
+    except (ValueError, csv.Error) as exc:
+        print(f"followscore: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":  # pragma: no cover

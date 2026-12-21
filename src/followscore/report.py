@@ -18,6 +18,7 @@ CSV_COLUMNS = [
     "affinity",
     "readwise_saves",
     "cached_posts",
+    "needs_posts",
     "archetype",
     "top_pillars",
     "followers",
@@ -40,6 +41,7 @@ def _row(score: dict[str, Any]) -> dict[str, Any]:
         "affinity": f.get("affinity", ""),
         "readwise_saves": f.get("readwise_saves", 0),
         "cached_posts": f.get("cached_post_count", 0),
+        "needs_posts": f.get("needs_posts", False),
         "archetype": f.get("archetype", ""),
         "top_pillars": " ".join(top),
         "followers": f.get("followers", 0),
@@ -77,11 +79,12 @@ def _md_escape(text: Any) -> str:
 
 def render_markdown(
     scores: list[dict[str, Any]],
-    plan: dict[str, Any],
+    plan: dict[str, Any] | None,
     run_id: str,
     metrics: dict[str, Any] | None = None,
     ask_batch_size: int = 20,
-    cold_start: bool = False,
+    cold_start: bool | None = False,
+    mock: bool = False,
 ) -> str:
     counts = Counter(s["bucket"] for s in scores)
     lines = [
@@ -89,11 +92,21 @@ def render_markdown(
         "",
         "Suggestions only: nothing here changes who you follow.",
         "",
-        f"- Following: **{plan['following_count']}** (source: {plan['following_count_source']})",
     ]
-    if plan.get("target_following") is not None:
-        lines.append(f"- Target: {plan['target_following']}")
-    lines.append(f"- Projected after suggested cuts: {plan['projected_following']}")
+    if mock:
+        lines.append("**Test run with mock judge labels.**")
+    if plan is None:
+        lines.append("Historical counts, mode and model metrics are unavailable for this run.")
+    else:
+        following = plan["following_count"]
+        projected = plan["projected_following"]
+        lines.append(f"- Following: **{following}** (source: {plan['following_count_source']})")
+        if plan.get("target_following") is not None:
+            lines.append(f"- Target: {plan['target_following']}")
+        lines.append(
+            f"- Projected after suggested cuts: {following - projected} fewer accounts "
+            f"({projected} remaining)"
+        )
     if cold_start:
         lines.append(
             "- Mode: **cold-start** (heuristics + affinity + judge; log keep/cut decisions "
@@ -139,10 +152,13 @@ def render_markdown(
                 + " |"
             )
 
-    ordered = sort_scores(scores)
+    unresolved = [s for s in scores if s["features"].get("needs_posts")]
+    ordered = sort_scores([s for s in scores if not s["features"].get("needs_posts")])
     cuts = [s for s in ordered if s["bucket"] == LIKELY_CUT]
     table("Likely cut", cuts)
-    ask = [s for s in scores if s["bucket"] == ASK]
+    if unresolved:
+        table("Unresolved pending post lookup", unresolved)
+    ask = [s for s in ordered if s["bucket"] == ASK]
     ask.sort(key=lambda s: abs((s["keep_prob"] if s["keep_prob"] is not None else 0.5) - 0.5))
     table(f"Ask: {min(len(ask), ask_batch_size)} most uncertain", ask[:ask_batch_size])
     table("Likely keep", [s for s in ordered if s["bucket"] == LIKELY_KEEP])

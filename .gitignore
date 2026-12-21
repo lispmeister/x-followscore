@@ -20,6 +20,7 @@ private/
 *.sqlite
 *.sqlite3
 *.jsonl
+*.json
 *.csv
 *.tsv
 *.parquet

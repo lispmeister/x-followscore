@@ -153,7 +153,9 @@ def word_boundary_pattern(pattern: str) -> str:
     if not p:
         raise ValueError("empty pattern")
     left = r"\b" if (p[0].isalnum() or p[0] == "_") else ""
-    right = r"\b" if (p[-1].isalnum() or p[-1] == "_") else ""
+    # Optional plural suffixes and terminal groups still end on a word.
+    end = p.removesuffix("?")
+    right = r"\b" if end and (end[-1].isalnum() or end[-1] in "_)]") else ""
     return f"{left}(?:{p}){right}"
 
 
@@ -183,6 +185,14 @@ class Config:
     interests_path: Path | None = None
     policy_path: Path | None = None
     resolved_config_dir: Path | None = None
+
+    @property
+    def example_files(self) -> list[str]:
+        return [
+            name
+            for name, path in (("interests", self.interests_path), ("policy", self.policy_path))
+            if path is None or path.name.endswith(".example.yaml")
+        ]
 
     def policy_get(self, *keys: str, default: Any = None) -> Any:
         cur: Any = self.policy
@@ -216,9 +226,7 @@ def load_config(
     resolved = config_dir(cfg_dir, data_override=data_override)
     interests_path = _find_config("interests", resolved)
     policy_path = _find_config("policy", resolved)
-    interests = _deep_merge(
-        DEFAULT_INTERESTS, _load_yaml(interests_path) if interests_path else {}
-    )
+    interests = _deep_merge(DEFAULT_INTERESTS, _load_yaml(interests_path) if interests_path else {})
     policy = _deep_merge(DEFAULT_POLICY, _load_yaml(policy_path) if policy_path else {})
 
     arch_raw = interests.get("archetypes") or {}

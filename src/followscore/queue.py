@@ -8,10 +8,12 @@ right now and when the next slot opens.
 
 from __future__ import annotations
 
+import csv
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .identity import handle_token, identifier
 from .ingest import parse_time
 from .store import Store, utcnow
 
@@ -41,70 +43,53 @@ def iso(dt: datetime) -> str:
 
 
 def resolve_target(store: Store, value: str) -> tuple[str | None, str | None]:
-    """Resolve a handle or user id to ``(queue_key, handle)``.
-
-    * numeric id -> that id (handle filled from ``accounts`` when known)
-    * known handle -> the account's user id
-    * unknown handle -> ``handle:<handle>`` so it can still be queued
-    * a handle already queued under another key -> that existing key
-    """
-    clean = str(value).strip().lstrip("@").strip()
-    if not clean:
-        return None, None
-    existing = store.queue_find(clean)
-    if clean.isdigit():
-        acct = store.get_account(clean)
-        handle = acct["username"].lower() if acct and acct.get("username") else None
-        if existing is None and handle:
-            existing = store.queue_find(handle)
-        if existing is not None:
-            return existing["user_id"], existing["handle"] or handle
-        return clean, handle
-    handle = clean.lower()
-    if existing is not None:
-        return existing["user_id"], existing["handle"] or handle
+    """Resolve against current profiles, never against historical queue handles."""
+    uid, handle = identifier(value)
+    if uid:
+        acct = store.get_account(uid)
+        return uid, ((acct or {}).get("username") or "").lower() or None
+    assert handle is not None
     acct = store.account_by_username(handle)
-    if acct:
-        return str(acct["user_id"]), (acct.get("username") or handle).lower()
-    return UNRESOLVED_PREFIX + handle, handle
+    return (acct["user_id"] if acct else UNRESOLVED_PREFIX + handle), handle
 
 
-def read_target_file(path: str | Path) -> list[str]:
-    """Read handles/ids from a txt (one per line) or CSV file.
-
-    CSV: uses a ``handle`` / ``username`` / ``screen_name`` / ``user_id`` / ``id``
-    column when a header is present, otherwise the first column. Lines starting
-    with ``#`` and blank lines are ignored.
-    """
-    import csv
-
-    text = Path(path).read_text(encoding="utf-8")
-    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    if not lines:
+def read_target_file(path: str | Path, store: Store | None = None) -> list[str]:
+    """Parse complete CSV records, including quoted multiline fields."""
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as fh:
+        rows = [
+            row
+            for row in csv.reader(fh, strict=True)
+            if row and any(cell.strip() for cell in row) and not row[0].strip().startswith("#")
+        ]
+    if not rows:
         return []
-    rows = list(csv.reader(lines))
-    header = [c.strip().lower().lstrip("@") for c in rows[0]]
-    col = None
-    for name in ("handle", "username", "screen_name", "user_id", "id"):
-        if name in header:
-            col = header.index(name)
-            break
-    if col is not None:
-        rows = rows[1:]
-        idx = col
-    else:
-        idx = 0
-    out: list[str] = []
-    for row in rows:
-        if idx < len(row):
-            v = row[idx].strip()
-            if v:
-                out.extend(p.strip() for p in v.split(",") if p.strip())
+    header = [cell.strip().lower() for cell in rows[0]]
+    ids = [i for i, cell in enumerate(header) if cell in {"user_id", "id"}]
+    handles = [i for i, cell in enumerate(header) if cell in {"handle", "username", "screen_name"}]
+    if len(ids) > 1 or len(handles) > 1:
+        raise ValueError("Ambiguous approval columns")
+    out = []
+    for row in rows[1:] if ids or handles else rows:
+        if not ids and not handles:
+            token = row[0].strip()
+        else:
+            uid = row[ids[0]].strip() if ids and ids[0] < len(row) else ""
+            name = row[handles[0]].strip() if handles and handles[0] < len(row) else ""
+            if uid and not identifier(uid)[0]:
+                raise ValueError("Expected a numeric user ID in the approval file")
+            if uid and name:
+                account = store.account_by_username(name) if store else None
+                if not account or account["user_id"] != uid:
+                    raise ValueError("Approval ID and handle must identify the same account")
+            token = uid or handle_token(name)
+        if token:
+            identifier(token)  # A single cell is never a comma-separated approval list.
+            out.append(token)
     return out
 
 
 def _window_slots(
-    times: list[datetime], now: datetime, window: timedelta, cap: int
+    times: list[datetime], now: datetime, window: timedelta, cap: int, leases: list[datetime]
 ) -> tuple[int, datetime | None]:
     """Count events inside the rolling window and, when the cap is reached,
     the time at which a slot frees up."""
@@ -112,12 +97,11 @@ def _window_slots(
     # (clock skew) are counted too, so the budget errs on the safe side.
     inside = sorted(t for t in times if now - window < t)
     used = len(inside)
-    if cap <= 0:
+    if cap <= 0 or used + len(leases) < cap:
         return used, None
-    if used < cap:
-        return used, None
-    # The event that must age out of the window for usage to drop below cap.
-    frees = inside[used - cap] + window
+    # A reservation frees its slot on expiry or turns into an actual event.
+    releases = sorted([t + window for t in inside] + leases)
+    frees = releases[len(releases) - cap]
     return used, frees
 
 
@@ -130,10 +114,11 @@ def budget(store: Store, policy: dict[str, Any], now: datetime | None = None) ->
         for t in (parse_time(e["occurred_at"]) for e in store.queue_events("unfollowed"))
         if t is not None
     ]
-    used_15, free_15 = _window_slots(done_times, now, WINDOW_15M, ex["max_per_15m"])
-    used_60, free_60 = _window_slots(done_times, now, WINDOW_60M, ex["max_per_hour"])
-    rem_15 = max(0, ex["max_per_15m"] - used_15)
-    rem_60 = max(0, ex["max_per_hour"] - used_60)
+    leases = [datetime.fromisoformat(t) for t in store.active_reservations(iso(now)).values()]
+    used_15, free_15 = _window_slots(done_times, now, WINDOW_15M, ex["max_per_15m"], leases)
+    used_60, free_60 = _window_slots(done_times, now, WINDOW_60M, ex["max_per_hour"], leases)
+    rem_15 = max(0, ex["max_per_15m"] - used_15 - len(leases))
+    rem_60 = max(0, ex["max_per_hour"] - used_60 - len(leases))
 
     backoff_until: datetime | None = None
     rl_events = [
@@ -168,6 +153,7 @@ def budget(store: Store, policy: dict[str, Any], now: datetime | None = None) ->
     counts = store.queue_counts()
     return {
         "now": iso(now),
+        "reserved": len(leases),
         "pending": counts.get("pending", 0),
         "done": counts.get("done", 0),
         "removed": counts.get("removed", 0),
@@ -184,6 +170,41 @@ def budget(store: Store, policy: dict[str, Any], now: datetime | None = None) ->
         "next_available_at": iso(next_at) if next_at else None,
         "limits": ex,
     }
+
+
+def reserve_next(
+    store: Store, policy: dict[str, Any], limit: int | None, now: datetime | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
+    """Claim targets and rolling-window capacity. Commit before publishing the result."""
+    if not store.conn.in_transaction:
+        store.conn.execute("BEGIN IMMEDIATE")
+    now = _now(now)
+    status = budget(store, policy, now)
+    count = status["allowed_now"]
+    if limit is not None:
+        count = min(count, max(0, limit))
+    reserved = store.active_reservations(iso(now))
+    rows = []
+    if count:
+        current = store.current_following_ids() if store.latest_snapshot() else None
+        for item in store.queue_list():
+            uid = item["user_id"]
+            if uid in reserved or uid.startswith(UNRESOLVED_PREFIX):
+                continue
+            handle = item["handle"]
+            if current is not None and uid not in current:
+                continue
+            owner = store.account_by_username(handle) if handle else None
+            if not owner or owner["user_id"] != uid:
+                continue
+            rows.append(public_row(item))
+            if len(rows) == count:
+                break
+    expires_at = None
+    if rows:
+        expires_at = iso(now + WINDOW_15M)
+        store.reserve_accounts([row["user_id"] for row in rows], expires_at)
+    return status, rows, expires_at
 
 
 def public_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -206,14 +227,17 @@ def mark_done(
     record_decision: bool = True,
     note: str | None = None,
     now: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     now = now or utcnow()
     uid = str(row["user_id"])
     real_uid = None if uid.startswith(UNRESOLVED_PREFIX) else uid
-    store.queue_set_status(uid, "done", note=note, now=now)
+    if not store.queue_set_status(uid, "done", note=note, now=now):
+        return None
     store.queue_add_event(
         "unfollowed", user_id=real_uid, handle=row.get("handle"), occurred_at=now, detail=note
     )
+    if real_uid:
+        store.mark_reviewed(real_uid)
     if record_decision:
         store.add_decision(
             "cut",

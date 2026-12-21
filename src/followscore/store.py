@@ -28,9 +28,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
-SCHEMA = """
+ENGAGEMENTS_TABLE = """
+CREATE TABLE IF NOT EXISTS engagements (
+    engagement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT,
+    username TEXT,
+    kind TEXT NOT NULL,
+    post_id TEXT,
+    occurred_at TEXT,
+    source TEXT
+)
+"""
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS accounts (
     user_id TEXT PRIMARY KEY,
     username TEXT,
@@ -49,6 +61,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_seen_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_username ON accounts(username);
+CREATE INDEX IF NOT EXISTS idx_accounts_handle ON accounts(lower(username));
 
 CREATE TABLE IF NOT EXISTS account_history (
     user_id TEXT NOT NULL,
@@ -98,17 +111,7 @@ CREATE TABLE IF NOT EXISTS account_posts (
 CREATE INDEX IF NOT EXISTS idx_account_posts_user ON account_posts(user_id);
 
 
-CREATE TABLE IF NOT EXISTS engagements (
-    engagement_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id TEXT,
-    username TEXT,
-    kind TEXT NOT NULL,
-    post_id TEXT,
-    occurred_at TEXT,
-    source TEXT,
-    UNIQUE (kind, post_id, source)
-);
-CREATE INDEX IF NOT EXISTS idx_eng_user ON engagements(user_id);
+{ENGAGEMENTS_TABLE};
 
 CREATE TABLE IF NOT EXISTS readwise_saves (
     save_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +163,16 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS score_runs (
+    run_id TEXT PRIMARY KEY,
+    metadata_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reviewed_accounts (
+    run_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS unfollow_queue (
     user_id TEXT PRIMARY KEY,
     handle TEXT,
@@ -170,6 +183,11 @@ CREATE TABLE IF NOT EXISTS unfollow_queue (
     approved_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_unfollow_queue_handle ON unfollow_queue(handle);
+
+CREATE TABLE IF NOT EXISTS queue_reservations (
+    user_id TEXT PRIMARY KEY REFERENCES unfollow_queue(user_id),
+    expires_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS unfollow_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,19 +235,41 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
-        self.set_meta("schema_version", str(SCHEMA_VERSION))
-        self.conn.commit()
+        if int(self.get_meta("schema_version") or 0) < SCHEMA_VERSION:
+            self._migrate()
+
+    def _migrate(self) -> None:
+        # SQLite cannot drop a table-level UNIQUE constraint in place.
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            indexes = self.conn.execute("PRAGMA index_list(engagements)").fetchall()
+            if any(row["origin"] == "u" for row in indexes):
+                self.conn.execute("ALTER TABLE engagements RENAME TO engagements_old")
+                self.conn.execute(ENGAGEMENTS_TABLE)
+                self.conn.execute("INSERT INTO engagements SELECT * FROM engagements_old")
+                self.conn.execute("DROP TABLE engagements_old")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_eng_user ON engagements(user_id)")
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_eng_recipient ON engagements("
+                "kind, post_id, source, COALESCE('id:' || user_id, '@' || lower(username), ''))"
+            )
+            self.set_meta("schema_version", SCHEMA_VERSION)
 
     # -- lifecycle ---------------------------------------------------------
     def close(self) -> None:
-        self.conn.commit()
         self.conn.close()
 
     def __enter__(self) -> Store:
         return self
 
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        try:
+            if exc_type is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            self.close()
 
     # -- meta --------------------------------------------------------------
     def set_meta(self, key: str, value: Any) -> None:
@@ -282,17 +322,16 @@ class Store:
                 new, old = clean[f], existing[f]
                 if _blank(new):
                     merged[f] = old
-                elif _blank(old) or newer:
-                    merged[f] = new
-                elif (
-                    f == "protected"
-                    and source == "following"
-                    and (latest_following is None or observed_at >= latest_following)
+                elif f in {"username", "protected"} and (
+                    source == "following" or latest_following is not None
                 ):
-                    # Locked/private state comes from following snapshots. Other
-                    # ingests (likes, bookmarks, --account-posts) stamp "now" as
-                    # their observation time, which can be later than a newer
-                    # snapshot's date; that must not hide a switch to protected.
+                    # Activity exports may be undated or describe a previous owner.
+                    # Following snapshots have their own authoritative chronology.
+                    update = source == "following" and (
+                        latest_following is None or observed_at >= latest_following
+                    )
+                    merged[f] = new if update or _blank(old) else old
+                elif _blank(old) or newer:
                     merged[f] = new
                 else:
                     merged[f] = old
@@ -341,14 +380,23 @@ class Store:
         return dict(row) if row else None
 
     def account_by_username(self, username: str) -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM accounts WHERE lower(username) = lower(?) ORDER BY last_seen_at DESC",
+        rows = self.conn.execute(
+            "SELECT * FROM accounts WHERE lower(username) = lower(?) LIMIT 2",
             (username.lstrip("@"),),
-        ).fetchone()
-        return dict(row) if row else None
+        ).fetchall()
+        return dict(rows[0]) if len(rows) == 1 else None
 
     def all_accounts(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM accounts")]
+
+    def unique_handles(self) -> dict[str, str]:
+        """Only resolve handle-only facts when exactly one account owns that name."""
+        return dict(
+            self.conn.execute(
+                "SELECT lower(username), MIN(user_id) FROM accounts WHERE username IS NOT NULL "
+                "GROUP BY lower(username) HAVING COUNT(*) = 1"
+            )
+        )
 
     def historical_profile(self, user_id: str) -> dict[str, Any]:
         """Best-known profile: latest merged row, backfilled from history if blank."""
@@ -383,7 +431,6 @@ class Store:
             "INSERT OR IGNORE INTO snapshot_members(snapshot_id, user_id) VALUES(?, ?)",
             [(sid, m) for m in ids],
         )
-        self.conn.commit()
         return sid
 
     def latest_snapshot(self) -> dict[str, Any] | None:
@@ -428,7 +475,6 @@ class Store:
             "SELECT author_id, author_username FROM posts_index WHERE post_id = ?", (str(post_id),)
         ).fetchone()
         return (row["author_id"], row["author_username"]) if row else None
-
 
     # -- account posts -----------------------------------------------------
     def upsert_account_post(
@@ -549,13 +595,14 @@ class Store:
             user_id = acct["user_id"] if acct else None
         if user_id is None and not username:
             return False
+        username = username.lstrip("@").lower() if username else None
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO engagements"
             "(user_id, username, kind, post_id, occurred_at, source)"
             " VALUES(?, ?, ?, ?, ?, ?)",
             (
                 str(user_id) if user_id is not None else None,
-                username.lstrip("@").lower() if username else None,
+                username,
                 kind,
                 str(post_id) if post_id else f"{kind}:{user_id or username}:{occurred_at}",
                 occurred_at,
@@ -650,7 +697,7 @@ class Store:
 
     def judge_labels(self, run_id: str | None = None) -> dict[str, dict[str, Any]]:
         if run_id is None:
-            rows = self.conn.execute("SELECT * FROM judge_labels ORDER BY created_at")
+            rows = self.conn.execute("SELECT * FROM judge_labels ORDER BY created_at, rowid")
         else:
             rows = self.conn.execute("SELECT * FROM judge_labels WHERE run_id = ?", (run_id,))
         out: dict[str, dict[str, Any]] = {}
@@ -694,27 +741,69 @@ class Store:
     def latest_run_id(self) -> str | None:
         return self.get_meta("latest_run_id")
 
+    def invalidate_scores(self) -> None:
+        self.set_meta("scores_stale", "1")
+
+    def save_run(self, run_id: str, metadata: dict[str, Any]) -> None:
+        self.conn.execute(
+            "INSERT INTO score_runs(run_id, metadata_json) VALUES(?, ?)",
+            (run_id, json.dumps(metadata)),
+        )
+        self.set_meta("latest_run_id", run_id)
+        self.set_meta("scores_stale", "0")
+
+    def run_metadata(self, run_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT metadata_json FROM score_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def has_run(self, run_id: str) -> bool:
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM score_runs WHERE run_id = ? UNION ALL "
+                "SELECT 1 FROM scores WHERE run_id = ? LIMIT 1",
+                (run_id, run_id),
+            ).fetchone()
+            is not None
+        )
+
+    def mark_reviewed(self, user_id: str) -> None:
+        run_id = self.latest_run_id()
+        if run_id:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO reviewed_accounts VALUES(?, ?)", (run_id, user_id)
+            )
+
+    def reviewed_ids(self, run_id: str) -> set[str]:
+        return {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT user_id FROM reviewed_accounts WHERE run_id = ?", (run_id,)
+            )
+        }
+
     # -- unfollow queue & rate-limit log ---------------------------------
     def queue_find(self, key: str) -> dict[str, Any] | None:
-        """Find a queue row by user_id, by handle, or (for handles) by the
-        account's user_id resolved through ``accounts``."""
+        """Resolve handles from current profiles. IDs only match their own queue row."""
         key = str(key).strip()
+        if not key.isdigit() and not key.startswith("handle:"):
+            handle = key.removeprefix("@").lower()
+            account = self.account_by_username(handle)
+            key = account["user_id"] if account else "handle:" + handle
         row = self.conn.execute(
-            "SELECT * FROM unfollow_queue WHERE user_id = ?", (key,)
+            "SELECT q.*, lower(a.username) AS current_handle FROM unfollow_queue q "
+            "LEFT JOIN accounts a ON a.user_id = q.user_id WHERE q.user_id = ?",
+            (key,),
         ).fetchone()
-        if row is None and not key.isdigit():
-            row = self.conn.execute(
-                "SELECT * FROM unfollow_queue WHERE lower(handle) = lower(?) "
-                "ORDER BY updated_at DESC",
-                (key.lstrip("@"),),
-            ).fetchone()
-            if row is None:
-                acct = self.account_by_username(key)
-                if acct:
-                    row = self.conn.execute(
-                        "SELECT * FROM unfollow_queue WHERE user_id = ?", (acct["user_id"],)
-                    ).fetchone()
-        return dict(row) if row else None
+        return self._queue_row(row) if row else None
+
+    def _queue_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        current_handle = item.pop("current_handle")
+        if item["status"] == "pending" and not item["user_id"].startswith("handle:"):
+            item["handle"] = current_handle
+        return item
 
     def queue_add(
         self,
@@ -727,7 +816,11 @@ class Store:
     ) -> str:
         """Enqueue an approved account. Returns 'added', 'requeued' or 'already_pending'."""
         now = now or utcnow()
+        user_id = str(user_id)
         handle = handle.lstrip("@").lower() if handle else None
+        if handle and not user_id.startswith("handle:"):
+            # Only a new explicit approval can supersede an unresolved placeholder.
+            self.queue_set_status("handle:" + handle, "removed", now=now)
         existing = self.conn.execute(
             "SELECT status FROM unfollow_queue WHERE user_id = ?", (str(user_id),)
         ).fetchone()
@@ -756,16 +849,14 @@ class Store:
         return "requeued"
 
     def queue_list(self, status: str | None = "pending") -> list[dict[str, Any]]:
-        if status is None or status == "all":
-            rows = self.conn.execute(
-                "SELECT * FROM unfollow_queue ORDER BY added_at, user_id"
-            )
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM unfollow_queue WHERE status = ? ORDER BY added_at, user_id",
-                (status,),
-            )
-        return [dict(r) for r in rows]
+        selected = status if status not in (None, "all") else None
+        rows = self.conn.execute(
+            "SELECT q.*, lower(a.username) AS current_handle FROM unfollow_queue q "
+            "LEFT JOIN accounts a ON a.user_id = q.user_id "
+            "WHERE (? IS NULL OR q.status = ?) ORDER BY q.added_at, q.user_id",
+            (selected, selected),
+        )
+        return [self._queue_row(r) for r in rows]
 
     def queue_counts(self) -> dict[str, int]:
         counts = {"pending": 0, "done": 0, "skipped": 0, "removed": 0}
@@ -777,11 +868,28 @@ class Store:
 
     def queue_set_status(
         self, user_id: str, status: str, *, note: str | None = None, now: str | None = None
-    ) -> None:
-        self.conn.execute(
-            "UPDATE unfollow_queue SET status = ?, updated_at = ?, note = COALESCE(?, note) "
-            "WHERE user_id = ?",
-            (status, now or utcnow(), note, str(user_id)),
+    ) -> bool:
+        changed = self.conn.execute(
+            "UPDATE unfollow_queue SET status = ?, updated_at = ?, note = COALESCE(?, note), "
+            "handle = COALESCE((SELECT lower(username) FROM accounts WHERE user_id = ?), handle) "
+            "WHERE user_id = ? AND status = 'pending'",
+            (status, now or utcnow(), note, user_id, user_id),
+        ).rowcount
+        if changed:
+            self.conn.execute("DELETE FROM queue_reservations WHERE user_id = ?", (user_id,))
+        return bool(changed)
+
+    def active_reservations(self, now: str) -> dict[str, str]:
+        return dict(
+            self.conn.execute(
+                "SELECT user_id, expires_at FROM queue_reservations WHERE expires_at > ?", (now,)
+            )
+        )
+
+    def reserve_accounts(self, ids: Iterable[str], expires_at: str) -> None:
+        self.conn.executemany(
+            "INSERT OR REPLACE INTO queue_reservations(user_id, expires_at) VALUES (?, ?)",
+            [(uid, expires_at) for uid in ids],
         )
 
     def queue_add_event(
@@ -814,6 +922,9 @@ class Store:
 
     def table_counts(self) -> dict[str, int]:
         tables = [
+            "score_runs",
+            "reviewed_accounts",
+            "queue_reservations",
             "accounts",
             "account_history",
             "snapshots",

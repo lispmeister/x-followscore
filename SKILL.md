@@ -52,8 +52,8 @@ Check `doctor --json` for stale snapshots, missing bios/posts, or `cold_start: t
 
 ## Step 3: Score (Cold-Start or Trained)
 
-- If `doctor` shows `cold_start: false`, run `followscore train --json` first.
-- On day one (`cold_start: true`), skip `train` and run `score` directly:
+- If `doctor` shows `ready_to_train: true`, run `uv run followscore train --json` first. Scoring uses cold start until a compatible model has enough examples per class.
+- Run the score command even when training is unavailable.
   ```bash
   uv run followscore score --json
   ```
@@ -93,12 +93,12 @@ Pull the next actionable batch cleanly in JSON:
 uv run followscore next-batch --limit 20 --json
 ```
 
-Present the batch to the user with handle, bucket, reason, and a short post snippet. Once the user replies with their choices, log them atomically:
+Return any entries with `needs_posts: true` to Step 4. If recent posts are unavailable, leave those accounts unresolved. Present the remaining batch with handle, bucket, reason, and a short post snippet. Once the user replies, log their choices atomically.
 ```bash
 uv run followscore decide --keep @alice --cut @bob,@carol --known @erin --json
 ```
 
-Keeps and cuts you log here train the model and calibrate the judge; they do not lock an account into Protect. After logging ~10 keeps and ~10 cuts, run `followscore train --json` to activate the personalized model. Execute approved unfollows only with explicit user confirmation and human-paced rate limits.
+The next batch skips reviewed accounts for this run. Use `--include-reviewed` to revisit them. Rescore after flagging known identities. A rescore starts a new review. Keeps and cuts train the model and calibrate the judge. After logging about 10 keeps and 10 cuts, run `uv run followscore train --json`. Execute approved unfollows only with explicit user confirmation.
 
 ## Step 7: Drain the Approved Unfollow Queue
 
@@ -112,7 +112,7 @@ uv run followscore queue add @bob @carol --note "approved batch" --json
 uv run followscore queue next --limit 30 --json
 ```
 
-3. If `allowed_now` is 0, wait until `wait_until` before the next round.
+3. If `allowed_now` is 0, wait until `wait_until` before the next round. The returned accounts and budget are reserved for 15 minutes. Check the ID and current handle, discard expired batches and request a fresh batch. Use `queue list` for read-only inspection. If logging fails after a confirmed action, stop and reconcile by ID with `queue done` before resuming.
 4. In the signed-in browser, unfollow each returned account directly from `x.com/<your-handle>/following`, waiting a random `min_delay_seconds` to `max_delay_seconds` (4–12 s by default) between unfollows. Never use X's internal API or copied cookies.
 5. After each confirmed unfollow:
    ```bash

@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .identity import handle_token, identifier
 from .store import Store, utcnow
 
 X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
@@ -56,7 +57,7 @@ DATE_IN_NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 def read_json(path: str | Path) -> Any:
     p = Path(path)
     text = p.read_text(encoding="utf-8")
-    if p.suffix == ".jsonl":
+    if p.suffix.lower() == ".jsonl":
         # Split strictly on "\n" so U+2028/U+2029 inside bio/post strings never break lines.
         return [json.loads(line) for line in text.split("\n") if line.strip()]
     return json.loads(text)
@@ -226,13 +227,23 @@ def profile_from_user(u: dict[str, Any]) -> dict[str, Any]:
 
 def _following_users(payload: Any) -> list[dict[str, Any]]:
     if isinstance(payload, dict):
+        if payload.get("errors") or payload.get("error"):
+            raise ValueError("Following export contains errors")
+        meta = payload.get("meta") or {}
+        if not isinstance(meta, dict) or meta.get("next_token") or payload.get("next_token"):
+            raise ValueError("Incomplete following export. Combine all pages before importing.")
         for key in ("data", "users", "following"):
             if isinstance(payload.get(key), list):
-                return [u for u in payload[key] if isinstance(u, dict)]
-        return []
-    if isinstance(payload, list):
-        return [u for u in payload if isinstance(u, dict)]
-    return []
+                payload = payload[key]
+                break
+    if not isinstance(payload, list) or any(
+        not isinstance(u, dict)
+        or not str(u.get("id") or "").strip()
+        or not isinstance(u.get("public_metrics") or {}, dict)
+        for u in payload
+    ):
+        raise ValueError("Expected a complete following list of user objects with IDs")
+    return payload
 
 
 def _referenced(post: dict[str, Any]) -> list[dict[str, Any]]:
@@ -257,8 +268,6 @@ def _post_urls(post: dict[str, Any]) -> list[str]:
                         if u.get(f):
                             urls.append(str(u[f]))
     return urls
-
-
 
 
 def _included_posts_map(payload: Any) -> dict[str, dict[str, Any]]:
@@ -323,6 +332,7 @@ def _record_account_post(
         source=source,
     )
 
+
 # ---------------------------------------------------------------------------
 # ingesters
 # ---------------------------------------------------------------------------
@@ -343,6 +353,13 @@ def ingest_following(
     """Store a following snapshot and merge every profile into ``accounts``."""
     payload = read_json(path)
     users = _following_users(payload)
+    if not users and Path(path).suffix.lower() == ".jsonl":
+        raise ValueError("Empty JSONL export. Use an explicit JSON list for zero follows.")
+    if declared_count is None and isinstance(payload, dict):
+        meta = payload.get("meta") or {}
+        declared_count = meta.get("following_count", payload.get("following_count"))
+    if declared_count is not None and int(declared_count) != len({str(u["id"]) for u in users}):
+        raise ValueError("Incomplete following export. Unique IDs differ from following_count.")
     taken = iso(taken_at) or (iso(payload.get("fetched_at")) if isinstance(payload, dict) else None)
     if not taken:
         m = DATE_IN_NAME_RE.search(Path(path).name)
@@ -367,11 +384,7 @@ def ingest_following(
                 _record_account_post(store, p, uid, source="following")
         if u.get("most_recent_post_id") and uid:
             store.index_post(u.get("most_recent_post_id"), uid, prof.get("username"))
-    if declared_count is None and isinstance(payload, dict):
-        meta = payload.get("meta") or {}
-        declared_count = meta.get("following_count") or payload.get("following_count")
     sid = store.add_snapshot(ids, taken, source=str(path), declared_count=declared_count)
-    store.commit()
     return sid
 
 
@@ -382,6 +395,11 @@ def _index_included_posts(store: Store, payload: Any, users: dict[str, dict[str,
         store.index_post(p.get("id"), aid, uname)
 
 
+def _observed_at(payload: Any, override: str | None) -> str:
+    fetched = payload.get("fetched_at") if isinstance(payload, dict) else None
+    return iso(override) or iso(fetched) or utcnow()
+
+
 def ingest_activity(
     store: Store, path: str | Path, kind: str, observed_at: str | None = None
 ) -> dict[str, int]:
@@ -390,7 +408,7 @@ def ingest_activity(
         raise ValueError("kind must be 'like' or 'bookmark'")
     payload = read_json(path)
     users = _users_of(payload)
-    observed = iso(observed_at) or utcnow()
+    observed = _observed_at(payload, observed_at)
     for u in users.values():
         store.upsert_account(profile_from_user(u), observed_at=observed, source=kind)
     posts = _posts_of(payload)
@@ -428,7 +446,6 @@ def ingest_activity(
             source=kind,
         ):
             stats["recorded"] += 1
-    store.commit()
     return stats
 
 
@@ -446,22 +463,20 @@ def _resolve_reference(
         aid = rp.get("author_id")
         if aid:
             return str(aid), (users.get(str(aid)) or {}).get("username")
-    # 2. expanded URL of the quoted post
+    # 2. Indexed IDs survive handle changes, unlike old expanded URLs and RT text.
     if ref_id:
+        hit = store.post_author(ref_id)
+        if hit and hit[0]:
+            return hit
         for url in _post_urls(post):
             m = STATUS_RE.search(url)
             if m and m.group(2) == str(ref_id) and m.group(1).lower() not in RESERVED_PATHS:
                 handle = m.group(1).lower()
                 acct = store.account_by_username(handle)
                 return (acct["user_id"] if acct else None), handle
-        # 3. post-author index built from likes, bookmarks, snapshots and posts
-        hit = store.post_author(ref_id)
-        if hit and (hit[0] or hit[1]):
-            aid, uname = hit
-            if not aid and uname:
-                acct = store.account_by_username(uname)
-                aid = acct["user_id"] if acct else None
-            return aid, uname
+        if hit and hit[1]:
+            acct = store.account_by_username(hit[1])
+            return (acct["user_id"] if acct else None), hit[1]
     return None, None
 
 
@@ -471,7 +486,7 @@ def ingest_posts(
     """Ingest your own posts and record reposts, replies, quote-posts and mentions."""
     payload = read_json(path)
     users = _users_of(payload)
-    observed = iso(observed_at) or utcnow()
+    observed = _observed_at(payload, observed_at)
     for u in users.values():
         store.upsert_account(profile_from_user(u), observed_at=observed, source="posts")
     posts = _posts_of(payload)
@@ -512,12 +527,12 @@ def ingest_posts(
             handled = True
             m = RT_RE.match(str(p.get("text") or ""))
             aid, uname = _resolve_reference(store, p, kinds["retweeted"], users, included)
-            if m:
+            if m and not aid:
                 uname = m.group(1).lower()
                 acct = store.account_by_username(uname)
                 aid = acct["user_id"] if acct else aid
             if (aid or uname) and str(aid) != str(self_id):
-                store.add_engagement(
+                inserted = store.add_engagement(
                     "repost",
                     user_id=aid,
                     username=uname,
@@ -525,12 +540,12 @@ def ingest_posts(
                     occurred_at=when,
                     source="posts",
                 )
-                stats["repost"] += 1
+                stats["repost"] += int(inserted)
         if "quoted" in kinds:
             handled = True
             aid, uname = _resolve_reference(store, p, kinds["quoted"], users, included)
             if (aid or uname) and str(aid) != str(self_id):
-                store.add_engagement(
+                inserted = store.add_engagement(
                     "quote",
                     user_id=aid,
                     username=uname,
@@ -538,7 +553,7 @@ def ingest_posts(
                     occurred_at=when,
                     source="posts",
                 )
-                stats["quote"] += 1
+                stats["quote"] += int(inserted)
             elif not (aid or uname):
                 stats["quote_unresolved"] += 1
                 store.conn.execute(
@@ -559,7 +574,7 @@ def ingest_posts(
                     acct = store.account_by_username(uname)
                     aid = acct["user_id"] if acct else None
             if (aid or uname) and str(aid) != str(self_id):
-                store.add_engagement(
+                inserted = store.add_engagement(
                     "reply",
                     user_id=aid,
                     username=uname,
@@ -567,7 +582,7 @@ def ingest_posts(
                     occurred_at=when,
                     source="posts",
                 )
-                stats["reply"] += 1
+                stats["reply"] += int(inserted)
             elif not (aid or uname):
                 stats["reply_unresolved"] += 1
         if not handled:
@@ -589,7 +604,7 @@ def ingest_posts(
             if not aid and uname:
                 acct = store.account_by_username(uname)
                 aid = acct["user_id"] if acct else None
-            store.add_engagement(
+            inserted = store.add_engagement(
                 "mention",
                 user_id=aid,
                 username=uname,
@@ -597,10 +612,8 @@ def ingest_posts(
                 occurred_at=when,
                 source="posts",
             )
-            stats["mention"] += 1
-    store.commit()
+            stats["mention"] += int(inserted)
     return stats
-
 
 
 _ENVELOPE_KEYS = {
@@ -631,7 +644,7 @@ def ingest_account_posts(
     """
     payload = read_json(path)
     users = _users_of(payload)
-    observed = iso(observed_at) or utcnow()
+    observed = _observed_at(payload, observed_at)
     for u in users.values():
         store.upsert_account(profile_from_user(u), observed_at=observed, source="account_posts")
     _index_included_posts(store, payload, users)
@@ -669,11 +682,8 @@ def ingest_account_posts(
         if not username and author:
             username = author.get("username")
         if not author_id and hint:
-            clean_hint = hint.strip().lstrip("@")
-            if clean_hint.isdigit():
-                author_id = clean_hint
-            else:
-                username = username or clean_hint
+            author_id, hint_handle = identifier(hint)
+            username = username or hint_handle
         if not author_id and not username:
             username = x_handle_from_url(p.get("url"))
         if not author_id and username:
@@ -685,7 +695,6 @@ def ingest_account_posts(
         store.index_post(p.get("id"), str(author_id), username)
         if _record_account_post(store, p, str(author_id), source="account_posts"):
             stats["stored"] += 1
-    store.commit()
     return stats
 
 
@@ -715,6 +724,7 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
     for p in sorted(following_files, key=_snap_key):
         out.setdefault("snapshots", []).append(ingest_following(store, p))
 
+    own_posts: list[Path] = []
     for p in other_files:
         low = p.name.lower()
         ext = p.suffix.lower()
@@ -734,7 +744,13 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
             elif "reader" in low:
                 out.setdefault("reader_docs", []).append(ingest_reader_docs(store, p))
             elif "post" in low:
-                out.setdefault("posts", []).append(ingest_posts(store, p))
+                # Defer references until every timeline and activity file has
+                # populated the author index, including other own-post exports.
+                payload = read_json(p)
+                _index_included_posts(store, payload, _users_of(payload))
+                for post in _posts_of(payload):
+                    store.index_post(post.get("id"), post.get("author_id"))
+                own_posts.append(p)
             elif "dm" in low:
                 out.setdefault("dms", []).append(ingest_dms(store, p))
             elif "never_touch" in low:
@@ -765,6 +781,8 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
                 out.setdefault("known_identity", []).append(
                     ingest_handle_list(store, p, "known_identity")
                 )
+    for path in own_posts:
+        out.setdefault("posts", []).append(ingest_posts(store, path))
     return out
 
 
@@ -776,7 +794,7 @@ def ingest_dms(store: Store, path: str | Path) -> int:
     payload = read_json(path)
     items = payload if isinstance(payload, list) else (payload.get("dms") or [])
     n = 0
-    for i, item in enumerate(items):
+    for item in items:
         if not isinstance(item, dict):
             continue
         uid = item.get("user_id") or item.get("id")
@@ -787,12 +805,11 @@ def ingest_dms(store: Store, path: str | Path) -> int:
             "dm",
             user_id=str(uid) if uid else None,
             username=handle,
-            post_id=str(item.get("post_id") or f"dm:{i}:{item.get('ts')}"),
+            post_id=str(item["post_id"]) if item.get("post_id") else None,
             occurred_at=iso(item.get("ts") or item.get("created_at")),
             source="dm",
         ):
             n += 1
-    store.commit()
     return n
 
 
@@ -917,7 +934,6 @@ def ingest_readwise_highlights(store: Store, path: str | Path) -> dict[str, int]
             stats["sources"] += 1
             if uid:
                 stats["resolved"] += 1
-    store.commit()
     return stats
 
 
@@ -952,7 +968,6 @@ def ingest_reader_docs(store: Store, path: str | Path) -> dict[str, int]:
         )
         if uid:
             stats["resolved"] += 1
-    store.commit()
     return stats
 
 
@@ -984,7 +999,6 @@ def ingest_readwise_dm_saves(store: Store, path: str | Path) -> dict[str, int]:
         )
         if uid:
             stats["resolved"] += 1
-    store.commit()
     return stats
 
 
@@ -997,9 +1011,7 @@ def deduplicated_save_counts(store: Store) -> dict[str, dict[str, Any]]:
     for r in rows:
         if r["user_id"]:
             unresolved_by_key[r["source_key"]] = r["user_id"]
-    handle_to_id = {
-        a["username"].lower(): a["user_id"] for a in store.all_accounts() if a.get("username")
-    }
+    handle_to_id = store.unique_handles()
     for r in rows:
         uid = r["user_id"] or unresolved_by_key.get(r["source_key"])
         if not uid and r["username"]:
@@ -1032,7 +1044,6 @@ STATUS_MAP = {
     "unfollowed": "cut",
     "cut": "cut",
     "unfollow": "cut",
-    "suggested": "approved_cut",
     "approved_cut": "approved_cut",
     "never_touch": "never_touch",
     "protected": "never_touch",
@@ -1068,42 +1079,57 @@ def ingest_decisions(store: Store, path: str | Path, wave: str | None = None) ->
             note=r.get("note"),
         )
         stats[decision] = stats.get(decision, 0) + 1
-    store.commit()
     return stats
 
 
-def ingest_handle_list(store: Store, path: str | Path, decision: str) -> int:
-    """Ingest a plain list of handles / user ids (one per line, or CSV/JSON)."""
+def ingest_handle_list(store: Store, path: str | Path, decision: str) -> dict[str, int]:
+    """Record identity facts from JSON, JSONL, CSV or one identifier per line."""
     p = Path(path)
-    text = p.read_text(encoding="utf-8")
-    items: list[str] = []
-    if p.suffix == ".json":
-        payload = json.loads(text)
-        items = [
-            str(x if not isinstance(x, dict) else (x.get("handle") or x.get("user_id")))
-            for x in payload
-        ]
+    items: list[Any]
+    if p.suffix.lower() in {".json", ".jsonl"}:
+        items = read_json(p)
+        if not isinstance(items, list):
+            raise ValueError("Expected a list of identities")
     else:
-        for line in text.splitlines():
-            cell = line.split(",")[0].strip()
-            if cell and cell.lower() not in {"handle", "username", "user_id"}:
-                items.append(cell)
-    n = 0
-    for it in items:
-        it = it.strip().lstrip("@")
-        if not it:
-            continue
-        if it.isdigit():
-            store.add_decision(decision, user_id=it)
+        with p.open(encoding="utf-8-sig", newline="") as fh:
+            rows = [r for r in csv.reader(fh) if r and r[0].strip()]
+        header = [field.strip().lower() for field in rows[0]] if rows else []
+        if {"handle", "username", "user_id", "id"}.intersection(header):
+            items = [dict(zip(header, row, strict=False)) for row in rows[1:]]
         else:
-            store.add_decision(decision, user_id=None, username=it)
-        n += 1
-    store.commit()
-    return n
+            items = [row[0] for row in rows]
+
+    counts = {"resolved": 0, "unresolved": 0, "invalid": 0}
+    for item in items:
+        try:
+            if isinstance(item, dict):
+                uid = item.get("user_id") or item.get("id")
+                handle = item.get("handle") or item.get("username")
+                if uid:
+                    uid, _ = identifier(str(uid))
+                    if not uid:
+                        raise ValueError("Invalid user ID")
+                    handle = None
+                elif isinstance(handle, str):
+                    _, handle = identifier(handle_token(handle))
+                else:
+                    raise ValueError("Missing identity")
+            elif type(item) in (str, int):
+                uid, handle = identifier(str(item))
+            else:
+                raise ValueError("Invalid identity")
+        except ValueError:
+            counts["invalid"] += 1
+            continue
+        if handle:
+            acct = store.account_by_username(handle)
+            uid = acct["user_id"] if acct else None
+        store.add_decision(decision, user_id=uid, username=handle)
+        counts["resolved" if uid and store.get_account(uid) else "unresolved"] += 1
+    return counts
 
 
 def set_live_following(store: Store, count: int, fetched_at: str | None = None) -> None:
     """Record a freshly fetched live following count (e.g. from the profile)."""
     store.set_meta("live_following_count", int(count))
     store.set_meta("live_following_fetched_at", iso(fetched_at) or utcnow())
-    store.commit()

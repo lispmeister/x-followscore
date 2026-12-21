@@ -14,7 +14,7 @@ signals:
 affinity:
   strong_saves: 5        # A2: >= 5 deduplicated saves
   moderate_saves: 1      # A1: >= 1 deduplicated save, or any bookmark/mention
-  strong_kinds: [like, repost, reply, quote, dm]
+  strong_kinds: [like, repost, reply, quote, dm]  # [] treats all engagements as weak
 
 # Recency decay half-lives in days.
 recency:
@@ -34,7 +34,8 @@ model:
   seed: 7
   min_labels_per_class: 10  # below this, score runs cleanly in cold-start mode
 
-# Bucket thresholds on the model's keep probability.
+# Bucket thresholds on the model's keep probability. Ask and Likely cut
+# accounts with fewer than three posts stay out of cut projections.
 buckets:
   likely_keep_prob: 0.60
   likely_cut_prob: 0.40
@@ -48,7 +49,8 @@ protected_account_cut: true
 
 # Safe unfollow execution pacing for the offline `followscore queue` log.
 # followscore never performs unfollows itself; an agent draining an approved
-# queue in the browser checks these limits before every round.
+# queue in the browser checks these limits before every round. A queue next
+# reservation holds both rolling-window slots for up to 15 minutes.
 execution:
   max_per_15m: 38                 # max unfollows in any rolling 15 minutes
   max_per_hour: 100               # max unfollows in any rolling 60 minutes

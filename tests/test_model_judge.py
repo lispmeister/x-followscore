@@ -86,6 +86,8 @@ def test_model_roundtrip(tmp_path) -> None:
     m = LogisticModel(["a", "b", "c", "d"]).fit(x, y)
     m.save(tmp_path / "m.json")
     m2 = LogisticModel.load(tmp_path / "m.json")
+    assert m2.training_counts == m.training_counts
+    assert LogisticModel.from_dict(m.to_dict()).training_counts == m.training_counts
     assert np.allclose(m.predict_proba(x), m2.predict_proba(x))
 
 

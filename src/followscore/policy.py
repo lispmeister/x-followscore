@@ -37,6 +37,7 @@ from typing import Any
 from .config import Config
 from .features import AccountFeatures, strong_kinds_from_config
 from .ingest import parse_time
+from .judge import valid_confidence
 from .store import Store
 
 PROTECT = "Protect"
@@ -44,6 +45,7 @@ LIKELY_KEEP = "Likely keep"
 ASK = "Ask"
 LIKELY_CUT = "Likely cut"
 BUCKET_ORDER = [PROTECT, LIKELY_KEEP, ASK, LIKELY_CUT]
+MIN_REVIEW_POSTS = 3
 
 BUILDER_ARCHETYPES = {"builder_researcher", "founder_operator", "domain_analyst"}
 NOISE_ARCHETYPES = {"company_brand", "media_aggregator"}
@@ -78,14 +80,19 @@ def following_count(store: Store) -> tuple[int, str]:
     return int(snap["member_count"]), "snapshot"
 
 
-def _judge_confidence(judge: dict[str, Any] | None) -> float:
-    try:
-        return float((judge or {}).get("confidence", 0.0))
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def classify(
+    f: AccountFeatures,
+    cfg: Config,
+    keep_prob: float | None = None,
+    judge: dict[str, Any] | None = None,
+) -> Verdict:
+    verdict = _classify(f, cfg, keep_prob, judge)
+    if verdict.bucket in {ASK, LIKELY_CUT} and f.cached_post_count < MIN_REVIEW_POSTS:
+        verdict.flags.append("needs_posts")
+    return verdict
+
+
+def _classify(
     f: AccountFeatures,
     cfg: Config,
     keep_prob: float | None = None,
@@ -124,8 +131,10 @@ def classify(
         )
 
     # 3. Judge suggestion (optional). A high-confidence Protect verdict protects.
+    if judge and not valid_confidence(judge.get("confidence", 0.0)):
+        judge = None  # Ignore malformed labels already saved by older versions.
     judge_bucket = (judge or {}).get("suggested_bucket")
-    judge_conf = _judge_confidence(judge)
+    judge_conf = (judge or {}).get("confidence", 0.0)
     cut_conf = float(cfg.policy_get("buckets", "judge_cut_confidence", default=0.60))
     judge_reason = str((judge or {}).get("reason") or "")
     if judge_bucket == PROTECT and judge_conf >= float(
@@ -312,18 +321,27 @@ def plan_cuts(
     """
     count, source = following_count(store)
     target = cfg.policy.get("target_following")
-    confident = [uid for uid, v in verdicts.items() if v.bucket == LIKELY_CUT]
+    unresolved = {uid for uid, v in verdicts.items() if "needs_posts" in v.flags}
+    confident = [
+        uid for uid, v in verdicts.items() if v.bucket == LIKELY_CUT and uid not in unresolved
+    ]
     backfill: list[str] = []
-    projected = count - len(confident)
+    projected = max(0, count - len(confident))
     if target is not None and projected > int(target):
         need = projected - int(target)
-        ask = [uid for uid, v in verdicts.items() if v.bucket == ASK]
-        ask.sort(key=lambda u: (scores or {}).get(u, verdicts[u].keep_prob or 0.5))
+        ask = [uid for uid, v in verdicts.items() if v.bucket == ASK and uid not in unresolved]
+
+        def probability(uid: str) -> float:
+            p = (scores or {}).get(uid, verdicts[uid].keep_prob)
+            return 0.5 if p is None else p
+
+        ask.sort(key=probability)
         backfill = ask[:need]
     return {
         "following_count": count,
         "following_count_source": source,
         "target_following": target,
+        "unresolved": sorted(unresolved),
         "confident_cuts": confident,
         "backfill_cuts": backfill,
         "projected_following": projected - len(backfill),

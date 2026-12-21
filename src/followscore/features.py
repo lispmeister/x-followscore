@@ -57,7 +57,7 @@ ALL_ENGAGEMENT_KINDS = STRONG_KINDS | WEAK_KINDS
 
 def strong_kinds_from_config(cfg: Config) -> set[str]:
     raw = cfg.policy_get("affinity", "strong_kinds")
-    if raw:
+    if raw is not None:
         return {str(k).strip().lower() for k in raw if str(k).strip()}
     return set(STRONG_KINDS)
 
@@ -288,9 +288,7 @@ def model_vector(f: AccountFeatures, cfg: Config) -> list[float]:
 
 def latest_decisions(store: Store) -> dict[str, dict[str, Any]]:
     """Latest decision per account (by user_id), plus never_touch / known flags."""
-    handle_to_id = {
-        a["username"].lower(): a["user_id"] for a in store.all_accounts() if a.get("username")
-    }
+    handle_to_id = store.unique_handles()
     out: dict[str, dict[str, Any]] = {}
     for d in store.decisions():
         uid = d["user_id"] or (handle_to_id.get((d["username"] or "").lower()))
@@ -334,9 +332,7 @@ def build_features(
     saves = deduplicated_save_counts(store)
     decisions = latest_decisions(store)
     posts_by_user = store.account_posts_by_user(ids)
-    handle_to_id = {
-        a["username"].lower(): a["user_id"] for a in store.all_accounts() if a.get("username")
-    }
+    handle_to_id = store.unique_handles()
     eng: dict[str, dict[str, Any]] = {}
     for e in store.engagements():
         uid = e["user_id"] or handle_to_id.get((e["username"] or "").lower())

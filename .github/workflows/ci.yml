@@ -20,6 +20,6 @@ jobs:
       - run: uv run pytest -v
       - name: Privacy guard (no data files tracked)
         run: |
-          if git ls-files | grep -Ei '\.(db|sqlite3?|jsonl|csv|tsv|parquet|env)$'; then
+          if git ls-files | grep -Ei '\.(db|sqlite3?|jsonl?|csv|tsv|parquet|env)$'; then
             echo "Data files must not be committed"; exit 1
           fi

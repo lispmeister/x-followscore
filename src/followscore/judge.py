@@ -10,12 +10,14 @@ history. A MockJudge supports offline runs and tests.
 from __future__ import annotations
 
 import json
+import math
 import random
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .features import ARCHETYPES, AccountFeatures
+from .identity import handle_token
 
 BUCKETS = ["Protect", "Likely keep", "Ask", "Likely cut"]
 
@@ -109,8 +111,14 @@ def select_few_shots(
     return shots
 
 
-def _normalize_label(raw_label: dict[str, Any]) -> dict[str, Any]:
+def valid_confidence(value: Any) -> bool:
+    return type(value) in (float, int) and 0 <= value <= 1 and math.isfinite(value)
+
+
+def _normalize_label(raw_label: dict[str, Any], key: str) -> dict[str, Any]:
     labels = dict(raw_label)
+    if "confidence" in labels and not valid_confidence(labels["confidence"]):
+        raise ValueError(f"Invalid judge confidence for {key}. Expected a number from 0 to 1.")
     if labels.get("suggested_bucket") not in BUCKETS:
         labels["suggested_bucket"] = "Ask"
     if labels.get("archetype") not in ARCHETYPES:
@@ -146,7 +154,8 @@ def parse_judge_response(text: str | dict[str, Any] | list[Any]) -> dict[str, di
     if isinstance(data, dict) and "results" not in data:
         for key, val in data.items():
             if isinstance(val, dict):
-                out[str(key).lstrip("@").lower()] = _normalize_label(val)
+                token = handle_token(key) if str(key).startswith("@") else str(key).lower()
+                out[token] = _normalize_label(val, token)
         return out
 
     results = data.get("results", data) if isinstance(data, dict) else data
@@ -155,13 +164,14 @@ def parse_judge_response(text: str | dict[str, Any] | list[Any]) -> dict[str, di
     for r in results:
         if not isinstance(r, dict):
             continue
-        key = r.get("handle") or r.get("username") or r.get("user_id")
+        name = r.get("handle") or r.get("username")
+        key = str(r["user_id"]) if r.get("user_id") else (handle_token(name) if name else None)
         if not key:
             continue
-        labels = _normalize_label(r)
+        labels = _normalize_label(r, key)
         labels.pop("handle", None)
         labels.pop("username", None)
-        out[str(key).lstrip("@").lower()] = labels
+        out[key] = labels
     return out
 
 

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Queue approvals keep account IDs across handle changes and parse complete CSV records.
+  Concurrent callers reserve distinct accounts and capacity for 15 minutes. Completion
+  logs, decisions and status changes commit together.
+- Imports preserve multiple engagement recipients, respect following snapshot identity,
+  reject incomplete snapshots and resolve referenced authors across export files.
+  Known identities support JSONL. Unconfirmed suggestions no longer supply training labels.
+- Scoring checks training and current label counts. Cross-validation uses recency weights.
+  Historical reports retain run metadata. Provisional cuts stay out of projections.
+- Judge confidence is validated, mock labels stay local to their run and targets are
+  excluded from calibration examples. Review progress is tracked per run.
+- Fixed configuration fallback reporting, optional word endings and empty strong engagement
+  lists. Added JSON exports to the repository privacy checks.
+
+### Upgrade
+
+Back up private data before opening an existing store. The SQLite schema migrates
+automatically. Re-import source exports to recover previously dropped events, verify
+legacy labels and retrain when ready. See the README for migration limits.
+
 ## [0.3.1] - 2026-12-18
 
 ### Changed

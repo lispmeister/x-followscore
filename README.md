@@ -34,7 +34,7 @@ Every criterion that decides an account's bucket, in the order `score` applies t
 - The model does **not** use cached post counts, whether posts are cached at all, the number of pillars hit across all posts, or feed cost (whose repost/reply share depends on the capture source). Fetching recent posts with `needs-posts` / `--account-posts` therefore cannot raise `P(keep)` just because more posts are now cached.
 - Other model inputs: topic pillars and off-topic flags (posts weighted `post_weight: 1.0`, bio `bio_weight: 0.25`), archetype, affinity tier, Readwise saves, engagement and save recency, followers, dormancy (`dormant_after_days: 365`), and missing bio.
 - Feed cost (`high_volume_posts_per_day: 20`, `repost_heavy_ratio: 0.7`, dormancy, off-topic flags) is still reported for review.
-- After upgrading, re-run `followscore train`: an older `model.json` has a different feature set, so `score` falls back to cold-start mode until you retrain.
+- After upgrading, run `uv run followscore train` once `doctor --json` shows `ready_to_train: true`. Older models without training counts and models with a different feature set use cold-start mode until retrained.
 
 Past `keep` / `cut` decisions are training labels and judge few-shot examples only; they never override a bucket.
 
@@ -88,11 +88,11 @@ uv run followscore init
 uv run followscore ingest --raw-dir "$FOLLOWSCORE_DATA_DIR/raw"
 # or explicitly:
 uv run followscore ingest \
-  --following following.jsonl \
-  --likes likes.json \
-  --bookmarks bookmarks.json \
-  --posts my_posts.json \
-  --account-posts timeline_posts.json
+  --following "$FOLLOWSCORE_DATA_DIR/raw/following.jsonl" \
+  --likes "$FOLLOWSCORE_DATA_DIR/raw/likes.json" \
+  --bookmarks "$FOLLOWSCORE_DATA_DIR/raw/bookmarks.json" \
+  --posts "$FOLLOWSCORE_DATA_DIR/raw/my_posts.json" \
+  --account-posts "$FOLLOWSCORE_DATA_DIR/raw/timeline_posts.json"
 
 # 2. Preflight check
 uv run followscore doctor --json
@@ -110,17 +110,33 @@ uv run followscore score --json
 
 # 5. Judge in-session (the judge sees recent posts), triage, log decisions, and report
 uv run followscore judge-export --bucket Ask --limit 30 --format prompt
-uv run followscore judge-import judge_output.json --json
+uv run followscore judge-import "$FOLLOWSCORE_DATA_DIR/judge_output.json" --json
+uv run followscore score --json
 uv run followscore next-batch --limit 20 --json
 uv run followscore decide --keep @example_builder --cut @example_noise --known @example_friend
+uv run followscore score --json  # refresh after changing known identities
 uv run followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 ```
 
 **The post-first loop:** `needs-posts` -> fetch recent posts -> `ingest --account-posts` -> `score`. Run it before judging or recommending cuts on any borderline, **Ask**, or **Likely cut** account that has little or no cached post history. A score based on the bio alone is only a provisional guess.
 
+### Reviewing results
+
+- **Provisional evidence.** Ask and Likely cut accounts with fewer than three cached posts carry `needs_posts: true`. This includes locked accounts. They appear separately in Markdown and last in `next-batch` for lookup. They do not count toward confident cuts, backfill, or projected reductions. Leave them unresolved if posts cannot be retrieved.
+- **Judge input.** Export skips empty post histories and excludes target accounts from calibration examples. Supply confidence as a finite JSON number between 0 and 1. Invalid confidence rejects the import. Mock labels apply only to the mock run.
+- **Review progress.** `next-batch` skips accounts already reviewed in this run. Use `--include-reviewed` to see them again. A new score starts a fresh review. After ingesting data, importing judge labels, or adding known identities, rescore before requesting the next batch.
+- **Training.** Only explicit keep and cut decisions, including `approved_cut`, supply labels. Imported `suggested` rows are skipped. The model can be fitted experimentally with two examples per class. Both its training counts and current label counts must meet `min_labels_per_class: 10` before activation. `doctor` distinguishes training readiness from active scoring mode.
+- **History.** Each score uses a unique run ID. Explicit `--run-id` values must be new. `report --run-id` restores the saved plan, mode and model metrics. Older runs without this metadata report it as unavailable.
+
+### Upgrading an existing store
+
+Back up the private data directory before first use. Opening an older store migrates its engagement table automatically, preserving existing events and allowing multiple recipients per post. Re-ingest the original exports to recover dropped recipients, missing known identities and unresolved references. Import complete following snapshots, including all pages. Use an explicit JSON `[]` for a genuinely empty list. A failed CLI ingest rolls back all files in that invocation. Library callers should use `with Store(path) as store` or commit successful writes explicitly.
+
+Older versions stored some suggestions as approved cuts and could save mock verdicts or misattribute engagement. The database alone cannot reliably distinguish these from valid history. Check older labels against the original exports before retraining. If necessary, reconstruct scoring data in a separate private directory and preserve the original queue and execution history. Recheck pending approvals against current IDs before use.
+
 ## Scoring Policy & Default Weights
 
-All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/policy.example.yaml`. Override any of them in your private `policy.yaml`.
+All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/policy.example.yaml`. Override any of them in your private `policy.yaml`. An explicit `strong_kinds: []` treats every engagement as weak. The Readwise save thresholds still apply.
 
 ### 1. Signal Hierarchy (Post-First)
 
@@ -144,7 +160,6 @@ All defaults below live in `followscore.config.DEFAULT_POLICY` and `config/polic
 | Bucket | Rule |
 |---|---|
 | **Protect** | Signal-driven only: strong affinity (**A2**), an explicitly flagged `known_identity` (offline contact), or a judge `Protect` verdict with `confidence >= 0.80` (`protect_confidence: 0.80`). There are **no** explicit `never_touch` / `kept` hard overrides. Never suggested for unfollow. |
-
 | **Likely keep** | On-pillar builder/founder/analyst (prominent `prominent_followers: 50000`, `A1`, post topic hit, or high model prob), post-verified on-pillar in cold-start, model `P(keep) >= 0.60` (`likely_keep_prob: 0.60`), or judge `Likely keep` with confidence >= `judge_cut_confidence: 0.60`. Never when the judge suggests `Likely cut`. |
 | **Likely cut** | **A0** affinity with low probability (`P(keep) <= 0.40`, `likely_cut_prob: 0.40`, or cold-start): off-topic, noise archetype off-pillar, dormant off-pillar, or off-pillar low-prob. |
 | **Ask** | Everything uncertain; surfaced in batches of `ask_batch_size: 20` sorted closest to `P(keep) = 0.50`. |
@@ -166,7 +181,7 @@ There are no explicit protection overrides. Legacy `never_touch` lists and rows 
 ```bash
 # 1. After the user approves a list, enqueue exactly those accounts (handles or user ids)
 uv run followscore queue add @example_noise @example_dormant --note "approved batch" --json
-uv run followscore queue add --from-file approved.txt --json      # txt (one per line) or CSV
+uv run followscore queue add --from-file "$FOLLOWSCORE_DATA_DIR/approved.txt" --json
 
 # 2. Check the budget before each round
 uv run followscore queue status --json
@@ -190,7 +205,9 @@ uv run followscore queue list --status pending --json    # pending | done | skip
 ```
 
 - `queue status` reports `pending`, `done`, unfollows in the last 15 and 60 minutes, `allowed_now`, `backoff_active`, and `next_available_at` when throttled or backed off.
-- `queue next` returns up to `min(limit, allowed_now)` pending accounts, plus `allowed_now`, `wait_until` (when `allowed_now` is 0), and the recommended `min_delay_seconds` / `max_delay_seconds`.
+- `queue next` atomically reserves up to `min(limit, allowed_now)` targets and their rolling-window slots for **15 minutes**. Its `allowed_now` is the allowance before this batch. Another call excludes reserved accounts and subtracts those slots. `queue status` reports the outstanding `reserved` count. Use `queue list` for a read-only inspection.
+- Finish before `reserved_until`. After expiry, discard the stale batch and request a new one. `queue done` replaces a reservation with an event. `queue remove` releases it. If logging fails after a confirmed browser action, stop and reconcile with `queue done` by ID before continuing. Never repeat the browser action just because logging failed.
+- Approvals follow account IDs across renames. Use `@` for an all-digit handle and bare digits for an ID. A CSV can contain a handle or ID column, or both if verified against the same account. Each target cell represents one identifier. Handle-only entries without a resolved ID, ambiguous profiles and accounts missing from the current snapshot are held out of dispatch. Verify the current profile and approval before re-adding by ID.
 - Only enqueue accounts the user has explicitly approved. Enqueueing is not approval by itself.
 
 ### Pacing defaults (`execution` in `policy.yaml`)
@@ -224,7 +241,7 @@ How to let Grok Bot run the end-to-end workflow safely:
 
 ## Privacy
 
-This repository contains **only** generic code, synthetic tests, and example configs. Never commit personal handles, user IDs, snapshots, CSVs, or SQLite databases.
+This repository contains **only** generic code, synthetic tests, and example configs. Never commit personal handles, user IDs, snapshots, CSVs, or SQLite databases. Git and CI exclude JSON and JSONL exports. Always keep private files outside the checkout.
 
 ## License
 
