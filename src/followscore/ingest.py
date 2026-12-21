@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .identity import handle_token, identifier
+from .identity import handle_token, identifier, valid_user_id
 from .store import Store, utcnow
 
 X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
@@ -238,7 +238,7 @@ def _following_users(payload: Any) -> list[dict[str, Any]]:
                 break
     if not isinstance(payload, list) or any(
         not isinstance(u, dict)
-        or not str(u.get("id") or "").strip()
+        or not valid_user_id(u.get("id"))
         or not isinstance(u.get("public_metrics") or {}, dict)
         for u in payload
     ):
@@ -408,7 +408,7 @@ def _ingest_profiles(
     for user in users.values():
         store.upsert_account(profile_from_user(user), observed_at=observed, source=source)
     if users:
-        store.resolve_engagements()
+        store.resolve_pending_identities()
     return users
 
 
@@ -436,12 +436,18 @@ def ingest_activity(
             username = author.get("username")
         if not author_id and not username:
             username = x_handle_from_url(p.get("url"))
+        inferred = not author_id
+        if not author_id and p.get("id"):
+            indexed = store.post_author(str(p["id"]))
+            if indexed and indexed[0]:
+                author_id = indexed[0]
+                username = indexed[1] or username
         if not author_id and username:
             author_id = store.engagement_recipient(
                 kind, username, p.get("id"), iso(p.get("created_at")), kind
             )
         if author_id:
-            store.index_post(p.get("id"), str(author_id), username)
+            store.index_post(p.get("id"), str(author_id), username, inferred=inferred)
             if _record_account_post(store, p, str(author_id), source=kind):
                 stats["posts_captured"] += 1
         if not author_id and not username:
@@ -526,6 +532,14 @@ def ingest_posts(
         pid = str(p.get("id")) if p.get("id") else None
         refs = _referenced(p)
         kinds = {r.get("type"): str(r.get("id")) for r in refs if r.get("id")}
+        if pid:
+            for ref_type, kind in (
+                ("retweeted", "repost"),
+                ("quoted", "quote"),
+                ("replied_to", "reply"),
+            ):
+                if ref_type in kinds and not (kind == "reply" and p.get("in_reply_to_user_id")):
+                    store.track_reference(pid, kind, kinds[ref_type], self_id, when)
         text = _post_text(p)
         handled = False
         if "retweeted" in kinds:
@@ -538,7 +552,7 @@ def ingest_posts(
                 # An expanded URL may name an unknown former handle.
                 uname = m.group(1).lower()
                 aid = store.engagement_recipient("repost", uname, pid, when, "posts")
-            if (aid or uname) and str(aid) != str(self_id):
+            if (aid or uname) and (not aid or str(aid) != str(self_id)):
                 inserted = store.add_engagement(
                     "repost",
                     user_id=aid,
@@ -553,7 +567,7 @@ def ingest_posts(
             aid, uname = _resolve_reference(store, p, kinds["quoted"], users, included)
             if not aid and uname:
                 aid = store.engagement_recipient("quote", uname, pid, when, "posts")
-            if (aid or uname) and str(aid) != str(self_id):
+            if (aid or uname) and (not aid or str(aid) != str(self_id)):
                 inserted = store.add_engagement(
                     "quote",
                     user_id=aid,
@@ -582,7 +596,7 @@ def ingest_posts(
                     uname = m.group(1).lower()
             if not aid and uname:
                 aid = store.engagement_recipient("reply", uname, pid, when, "posts")
-            if (aid or uname) and str(aid) != str(self_id):
+            if (aid or uname) and (not aid or str(aid) != str(self_id)):
                 inserted = store.add_engagement(
                     "reply",
                     user_id=aid,
@@ -691,13 +705,19 @@ def ingest_account_posts(
             username = username or hint_handle
         if not author_id and not username:
             username = x_handle_from_url(p.get("url"))
+        inferred = not author_id
+        if not author_id and p.get("id"):
+            indexed = store.post_author(str(p["id"]))
+            if indexed and indexed[0]:
+                author_id = indexed[0]
+                username = indexed[1] or username
         if not author_id and username:
             acct = store.account_by_username(username)
             author_id = acct["user_id"] if acct else None
         if not author_id:
             stats["unresolved_author"] += 1
             continue
-        store.index_post(p.get("id"), str(author_id), username)
+        store.index_post(p.get("id"), str(author_id), username, inferred=inferred)
         if _record_account_post(store, p, str(author_id), source="account_posts"):
             stats["stored"] += 1
     return stats
@@ -825,23 +845,17 @@ class EntityResolver:
     """Resolve Readwise authors to X accounts by handle, name, then domain."""
 
     def __init__(self, store: Store):
-        self.by_handle: dict[str, str] = {}
+        self.by_handle = store.historical_handles()
         self.by_name: dict[str, set[str]] = {}
         self.by_domain: dict[str, set[str]] = {}
         for a in store.all_accounts():
             uid = a["user_id"]
-            if a.get("username"):
-                self.by_handle[a["username"].lower()] = uid
             nm = normalize_name(a.get("name"))
             if nm:
                 self.by_name.setdefault(nm, set()).add(uid)
             dom = domain_of(a.get("url"))
             if dom:
                 self.by_domain.setdefault(dom, set()).add(uid)
-        for row in store.conn.execute(
-            "SELECT DISTINCT user_id, username FROM account_history WHERE username IS NOT NULL"
-        ):
-            self.by_handle.setdefault(row["username"].lower(), row["user_id"])
 
     def resolve(
         self,
@@ -990,9 +1004,12 @@ def ingest_readwise_dm_saves(store: Store, path: str | Path) -> dict[str, int]:
         key = canonical_source_key(item.get("url"), post_id=item.get("post_id"))
         if key is None:
             key = f"dm:{i}:{item.get('ts')}"
-        uid, uname, how = resolver.resolve(handle=handle, name=item.get("name"))
-        if not uid and item.get("user_id"):
-            uid, how = str(item["user_id"]), "user_id"
+        if item.get("user_id"):
+            if not valid_user_id(item["user_id"]):
+                raise ValueError("Invalid Readwise user ID")
+            uid, uname, how = str(item["user_id"]), handle, "user_id"
+        else:
+            uid, uname, how = resolver.resolve(handle=handle, name=item.get("name"))
         store.add_readwise_save(
             key,
             "dm",
@@ -1016,7 +1033,7 @@ def deduplicated_save_counts(store: Store) -> dict[str, dict[str, Any]]:
     for r in rows:
         if r["user_id"]:
             unresolved_by_key[r["source_key"]] = r["user_id"]
-    handle_to_id = store.unique_handles()
+    handle_to_id = store.historical_handles()
     for r in rows:
         uid = r["user_id"] or unresolved_by_key.get(r["source_key"])
         if not uid and r["username"]:
@@ -1054,6 +1071,7 @@ STATUS_MAP = {
     "protected": "never_touch",
     "known_identity": "known_identity",
     "known": "known_identity",
+    "never-touch": "never_touch",
 }
 
 
@@ -1067,6 +1085,9 @@ def ingest_decisions(store: Store, path: str | Path, wave: str | None = None) ->
         payload = read_json(p)
         rows = payload if isinstance(payload, list) else payload.get("decisions") or []
     stats: dict[str, int] = {}
+    # Date-only logs can contain multiple corrections on the same day. Keep
+    # the final training choice for a tied identity/time, independent of flags.
+    final = {}
     for r in rows:
         status = str(r.get("status") or r.get("decision") or "").strip().lower()
         decision = STATUS_MAP.get(status)
@@ -1075,15 +1096,26 @@ def ingest_decisions(store: Store, path: str | Path, wave: str | None = None) ->
             continue
         uid = r.get("user_id") or r.get("id")
         handle = r.get("handle") or r.get("username")
-        store.add_decision(
+        if not uid and handle:
+            uid = store.historical_owner(handle)
+        when = iso(r.get("date") or r.get("decided_at"))
+        key = (
+            str(uid) if uid else handle_token(handle or ""),
+            when,
+            decision if decision in {"known_identity", "never_touch"} else "label",
+        )
+        final[key] = (r, uid, handle, decision, when)
+    for r, uid, handle, decision, when in final.values():
+        changed = store.add_decision(
             decision,
             user_id=str(uid) if uid not in (None, "") else None,
             username=handle,
-            decided_at=iso(r.get("date") or r.get("decided_at")),
+            decided_at=when,
             wave=r.get("wave") or wave or (r.get("date") or None),
             note=r.get("note"),
         )
-        stats[decision] = stats.get(decision, 0) + 1
+        outcome = decision if changed else "unchanged"
+        stats[outcome] = stats.get(outcome, 0) + 1
     return stats
 
 
@@ -1097,7 +1129,7 @@ def ingest_handle_list(store: Store, path: str | Path, decision: str) -> dict[st
             raise ValueError("Expected a list of identities")
     else:
         with p.open(encoding="utf-8-sig", newline="") as fh:
-            rows = [r for r in csv.reader(fh) if r and r[0].strip()]
+            rows = [r for r in csv.reader(fh) if any(cell.strip() for cell in r)]
         header = [field.strip().lower() for field in rows[0]] if rows else []
         if {"handle", "username", "user_id", "id"}.intersection(header):
             items = [dict(zip(header, row, strict=False)) for row in rows[1:]]
@@ -1127,8 +1159,7 @@ def ingest_handle_list(store: Store, path: str | Path, decision: str) -> dict[st
             counts["invalid"] += 1
             continue
         if handle:
-            acct = store.account_by_username(handle)
-            uid = acct["user_id"] if acct else None
+            uid = store.historical_owner(handle)
         store.add_decision(decision, user_id=uid, username=handle)
         counts["resolved" if uid and store.get_account(uid) else "unresolved"] += 1
     return counts

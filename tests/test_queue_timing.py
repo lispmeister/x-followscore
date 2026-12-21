@@ -120,7 +120,9 @@ def test_mixed_batch_completion_rolls_back_all_targets(tmp_path, monkeypatch, ca
 def test_legacy_and_future_events_still_guard_the_budget(store):
     store.queue_add_event("unfollowed", occurred_at="Sat Aug 01 11:55:00 +0000 2026")
     store.queue_add_event("unfollowed", occurred_at=iso(NOW + MINUTE))
-    store.queue_add_event("rate_limited", occurred_at="now")
+    store.conn.execute(
+        "INSERT INTO unfollow_events(event_type, occurred_at) VALUES('rate_limited','now')"
+    )
     store.queue_add_event("rate_limited", occurred_at="Sat Aug 01 11:57:00 +0000 2026")
     status = budget(store, {}, NOW)
     assert status["unfollowed_last_15m"] == status["unfollowed_last_60m"] == 2

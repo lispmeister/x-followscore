@@ -19,6 +19,7 @@ CSV_COLUMNS = [
     "readwise_saves",
     "cached_posts",
     "needs_posts",
+    "mock",
     "archetype",
     "top_pillars",
     "followers",
@@ -62,14 +63,14 @@ def sort_scores(scores: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
-def write_csv(scores: list[dict[str, Any]], path: str | Path) -> Path:
+def write_csv(scores: list[dict[str, Any]], path: str | Path, *, mock: bool = False) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         w.writeheader()
         for s in sort_scores(scores):
-            w.writerow(_row(s))
+            w.writerow({**_row(s), "mock": mock})
     return p
 
 

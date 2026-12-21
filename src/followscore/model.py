@@ -10,8 +10,10 @@ AUC and Brier score. Implemented with numpy only.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
@@ -71,6 +73,26 @@ class LogisticModel:
     intercept_: float = 0.0
     training_counts: tuple[int, int] | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
+    feature_signature: str | None = None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.l2) or self.l2 < 0:
+            raise ValueError("L2 regularization must be finite and nonnegative")
+
+    def validate(self) -> None:
+        for name, vector in (
+            ("coef", self.coef_),
+            ("mean", self.scaler.mean_),
+            ("scale", self.scaler.scale_),
+        ):
+            if (
+                vector is None
+                or vector.shape != (len(self.feature_names),)
+                or not np.isfinite(vector).all()
+            ):
+                raise ValueError(f"Invalid model {name}")
+        if not math.isfinite(self.intercept_) or np.any(self.scaler.scale_ <= 0):
+            raise ValueError("Invalid model intercept or scale")
 
     def fit(
         self,
@@ -86,6 +108,17 @@ class LogisticModel:
         x = np.asarray(x, dtype=float)
         y = np.asarray(y, dtype=float)
         w = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float).copy()
+        if (
+            x.shape != (len(y), len(self.feature_names))
+            or y.ndim != 1
+            or w.shape != y.shape
+            or not np.isfinite(x).all()
+            or not np.isin(y, [0, 1]).all()
+            or not np.isfinite(w).all()
+            or (w < 0).any()
+            or not w.sum() > 0
+        ):
+            raise ValueError("Invalid training data or weights")
         if balance_classes:
             w = w * class_weights(y)
         w = w / w.mean()
@@ -106,6 +139,7 @@ class LogisticModel:
         self.intercept_ = float(theta[0])
         self.coef_ = theta[1:]
         self.training_counts = (int((y == 1).sum()), int((y == 0).sum()))
+        self.validate()
         return self
 
     def predict_proba(self, x: np.ndarray) -> np.ndarray:
@@ -123,6 +157,7 @@ class LogisticModel:
     def to_dict(self) -> dict[str, Any]:
         return {
             "feature_names": self.feature_names,
+            "feature_signature": self.feature_signature,
             "training_counts": self.training_counts,
             "metrics": self.metrics,
             "l2": self.l2,
@@ -134,7 +169,10 @@ class LogisticModel:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> LogisticModel:
+        if not isinstance(d, dict) or not isinstance(d.get("feature_names"), list):
+            raise ValueError("Invalid model schema")
         m = cls(feature_names=list(d["feature_names"]), l2=float(d.get("l2", 1.0)))
+        m.feature_signature = d.get("feature_signature")
         counts = d.get("training_counts")
         if isinstance(counts, (list, tuple)) and len(counts) == 2:
             m.training_counts = (int(counts[0]), int(counts[1]))
@@ -145,10 +183,21 @@ class LogisticModel:
         if d.get("mean") is not None:
             m.scaler.mean_ = np.asarray(d["mean"], dtype=float)
             m.scaler.scale_ = np.asarray(d["scale"], dtype=float)
+        m.validate()
         return m
 
     def save(self, path: str | Path) -> None:
-        Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        self.validate()
+        data = json.dumps(self.to_dict(), indent=2, allow_nan=False)
+        target = Path(path)
+        fh = NamedTemporaryFile(mode="w", dir=target.parent, encoding="utf-8", delete=False)
+        tmp = Path(fh.name)
+        try:
+            with fh:
+                fh.write(data)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path: str | Path) -> LogisticModel:

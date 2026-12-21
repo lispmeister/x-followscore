@@ -29,7 +29,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-SCHEMA_VERSION = 5
+from .identity import valid_user_id
+
+SCHEMA_VERSION = 6
 
 # Only ISO dates belong in the time index. Other inputs (including SQLite's
 # non-deterministic 'now') stay available for the legacy parser in queue.budget.
@@ -78,9 +80,15 @@ CREATE TABLE IF NOT EXISTS account_history (
     followers_count INTEGER,
     following_count INTEGER,
     post_count INTEGER,
+    protected INTEGER,
+    verified INTEGER,
+    listed_count INTEGER,
+    created_at TEXT,
+    last_post_at TEXT,
     source TEXT,
     PRIMARY KEY (user_id, observed_at, source)
 );
+CREATE INDEX IF NOT EXISTS idx_history_handle ON account_history(lower(username));
 
 CREATE TABLE IF NOT EXISTS snapshots (
     snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,8 +107,18 @@ CREATE TABLE IF NOT EXISTS snapshot_members (
 CREATE TABLE IF NOT EXISTS posts_index (
     post_id TEXT PRIMARY KEY,
     author_id TEXT,
-    author_username TEXT
+    author_username TEXT,
+    inferred INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS pending_references (
+    post_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    self_id TEXT,
+    occurred_at TEXT,
+    PRIMARY KEY (post_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_target ON pending_references(target_id);
 CREATE TABLE IF NOT EXISTS account_posts (
     post_id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
@@ -143,6 +161,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     UNIQUE (user_id, username, decision, decided_at)
 );
 
+CREATE TABLE IF NOT EXISTS judge_exports (
+    run_id TEXT PRIMARY KEY,
+    targets_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS judge_labels (
     user_id TEXT NOT NULL,
     run_id TEXT NOT NULL,
@@ -189,6 +211,25 @@ CREATE TABLE IF NOT EXISTS unfollow_queue (
     reservation_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_unfollow_queue_handle ON unfollow_queue(handle);
+CREATE INDEX IF NOT EXISTS idx_queue_order ON unfollow_queue(status, added_at, user_id);
+
+CREATE TABLE IF NOT EXISTS queue_totals (
+    status TEXT PRIMARY KEY,
+    n INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS queue_insert AFTER INSERT ON unfollow_queue BEGIN
+    INSERT INTO queue_totals VALUES(NEW.status, 1)
+    ON CONFLICT(status) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS queue_delete AFTER DELETE ON unfollow_queue BEGIN
+    UPDATE queue_totals SET n = n - 1 WHERE status = OLD.status;
+END;
+CREATE TRIGGER IF NOT EXISTS queue_status AFTER UPDATE OF status ON unfollow_queue
+WHEN OLD.status != NEW.status BEGIN
+    UPDATE queue_totals SET n = n - 1 WHERE status = OLD.status;
+    INSERT INTO queue_totals VALUES(NEW.status, 1)
+    ON CONFLICT(status) DO UPDATE SET n = n + 1;
+END;
 
 CREATE TABLE IF NOT EXISTS queue_reservations (
     user_id TEXT PRIMARY KEY REFERENCES unfollow_queue(user_id),
@@ -227,6 +268,18 @@ PROFILE_FIELDS = (
 
 def utcnow() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+def parse_event_time(value: str) -> datetime | None:
+    """Require a complete ISO or legacy timestamp for rate-limit calculations."""
+    try:
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            stamp = datetime.strptime(value, "%a %b %d %H:%M:%S %z %Y")
+        return stamp.astimezone(UTC) if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def _blank(value: Any) -> bool:
@@ -288,9 +341,42 @@ class Store:
                 "CREATE INDEX IF NOT EXISTS idx_eng_handle_time ON engagements("
                 "username, kind, source, occurred_at) WHERE username IS NOT NULL"
             )
-            changes = self.conn.total_changes
-            self.resolve_engagements()
-            if self.conn.total_changes > changes and self.latest_run_id():
+            # Create after any table rebuild so the foreign key targets the live table.
+            self.conn.execute(
+                "CREATE TABLE IF NOT EXISTS engagement_aliases ("
+                "engagement_id INTEGER REFERENCES engagements(engagement_id) ON DELETE CASCADE,"
+                "username TEXT NOT NULL, PRIMARY KEY(username, engagement_id))"
+            )
+            if "inferred" not in {
+                r["name"] for r in self.conn.execute("PRAGMA table_info(posts_index)")
+            }:
+                # Earlier clients did not record provenance. Allow explicit IDs to repair them.
+                self.conn.execute(
+                    "ALTER TABLE posts_index ADD COLUMN inferred INTEGER NOT NULL DEFAULT 1"
+                )
+            history = {r["name"] for r in self.conn.execute("PRAGMA table_info(account_history)")}
+            for field, sql_type in (
+                ("protected", "INTEGER"),
+                ("verified", "INTEGER"),
+                ("listed_count", "INTEGER"),
+                ("created_at", "TEXT"),
+                ("last_post_at", "TEXT"),
+            ):
+                if field not in history:
+                    self.conn.execute(f"ALTER TABLE account_history ADD COLUMN {field} {sql_type}")
+            if "protected" not in history:
+                # Earlier versions retained only the merged lock state.
+                self.conn.execute(
+                    "UPDATE account_history SET protected = (SELECT protected FROM accounts a "
+                    "WHERE a.user_id = account_history.user_id) WHERE source = 'following' AND "
+                    "(user_id,observed_at) IN (SELECT user_id, MAX(observed_at) "
+                    "FROM account_history WHERE source='following' GROUP BY user_id)"
+                )
+            self.resolve_pending_identities()
+            if previous := self.latest_run_id():
+                if (self.run_metadata(previous) or {}).get("mock"):
+                    self.set_meta("latest_report_id", previous)
+                    self.set_meta("latest_run_id", None)
                 self.invalidate_scores()
             columns = self.conn.execute("PRAGMA table_info(queue_reservations)")
             if "reservation_id" not in {r["name"] for r in columns}:
@@ -311,6 +397,11 @@ class Store:
                     "UPDATE unfollow_queue SET reservation_count = 1 "
                     "WHERE user_id IN (SELECT user_id FROM queue_reservations)"
                 )
+            self.conn.execute("DELETE FROM queue_totals")
+            self.conn.execute(
+                "INSERT INTO queue_totals SELECT status,COUNT(*) FROM unfollow_queue "
+                "GROUP BY status"
+            )
             self.set_meta("schema_version", SCHEMA_VERSION)
 
     # -- lifecycle ---------------------------------------------------------
@@ -355,6 +446,8 @@ class Store:
         if uid is None or str(uid).strip() == "":
             return None
         uid = str(uid)
+        if not valid_user_id(uid):
+            raise ValueError("Expected a numeric user ID in the account profile")
         observed_at = observed_at or utcnow()
         clean: dict[str, Any] = {}
         for f in PROFILE_FIELDS:
@@ -374,25 +467,21 @@ class Store:
             )
         else:
             merged: dict[str, Any] = {}
-            newer = observed_at >= (existing["last_seen_at"] or "")
-            latest_following = self._latest_following_observation(uid)
+            # A sparse later snapshot says nothing about an absent field. Track
+            # each field independently, preferring following data for identity.
+            clocks = self._profile_clocks(uid)
             for f in PROFILE_FIELDS:
                 new, old = clean[f], existing[f]
-                if _blank(new):
-                    merged[f] = old
-                elif f in {"username", "protected"} and (
-                    source == "following" or latest_following is not None
-                ):
-                    # Activity exports may be undated or describe a previous owner.
-                    # Following snapshots have their own authoritative chronology.
-                    update = source == "following" and (
-                        latest_following is None or observed_at >= latest_following
-                    )
-                    merged[f] = new if update or _blank(old) else old
-                elif _blank(old) or newer:
-                    merged[f] = new
-                else:
-                    merged[f] = old
+                last = clocks[f]
+                if f in {"username", "protected"}:
+                    following = clocks[f"following_{f}"]
+                    if source == "following":
+                        last = following
+                    elif following is not None:
+                        merged[f] = old
+                        continue
+                update = not _blank(new) and (_blank(old) or not last or observed_at >= last)
+                merged[f] = new if update else old
             sets = ", ".join(f"{f} = ?" for f in PROFILE_FIELDS)
             self.conn.execute(
                 f"UPDATE accounts SET {sets}, first_seen_at = ?, last_seen_at = ? "
@@ -404,32 +493,37 @@ class Store:
                     uid,
                 ),
             )
+        columns = ["user_id", "observed_at", "source", *PROFILE_FIELDS]
+        values = [
+            uid,
+            observed_at,
+            source,
+            *(None if _blank(clean[f]) else clean[f] for f in PROFILE_FIELDS),
+        ]
+        updates = ", ".join(
+            f"{f} = COALESCE(excluded.{f}, account_history.{f})" for f in PROFILE_FIELDS
+        )
         self.conn.execute(
-            "INSERT OR IGNORE INTO account_history(user_id, observed_at, username, name, "
-            "description, url, followers_count, following_count, post_count, source) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                uid,
-                observed_at,
-                clean["username"],
-                clean["name"],
-                clean["description"],
-                clean["url"],
-                clean["followers_count"],
-                clean["following_count"],
-                clean["post_count"],
-                source,
-            ),
+            f"INSERT INTO account_history({', '.join(columns)}) "
+            f"VALUES({', '.join('?' * len(columns))}) ON CONFLICT(user_id, observed_at, source) "
+            f"DO UPDATE SET {updates}",
+            values,
         )
         return uid
 
-    def _latest_following_observation(self, user_id: str) -> str | None:
-        row = self.conn.execute(
-            "SELECT MAX(observed_at) FROM account_history "
-            "WHERE user_id = ? AND source = 'following'",
-            (str(user_id),),
+    def _profile_clocks(self, uid: str) -> sqlite3.Row:
+        clocks = [
+            f"MAX(CASE WHEN {f} IS NOT NULL AND {f} != '' THEN observed_at END) AS {f}"
+            for f in PROFILE_FIELDS
+        ]
+        clocks.extend(
+            f"MAX(CASE WHEN source='following' AND {f} IS NOT NULL AND {f} != '' "
+            f"THEN observed_at END) AS following_{f}"
+            for f in ("username", "protected")
+        )
+        return self.conn.execute(
+            f"SELECT {', '.join(clocks)} FROM account_history WHERE user_id = ?", (uid,)
         ).fetchone()
-        return row[0] if row and row[0] else None
 
     def get_account(self, user_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -455,6 +549,27 @@ class Store:
                 "GROUP BY lower(username) HAVING COUNT(*) = 1"
             )
         )
+
+    def historical_handles(self) -> dict[str, str]:
+        """Only names belonging to one ID across all recorded observations."""
+        return dict(
+            self.conn.execute(
+                "SELECT handle, MIN(user_id) FROM ("
+                "SELECT lower(username) AS handle, user_id FROM accounts UNION ALL "
+                "SELECT lower(username), user_id FROM account_history"
+                ") WHERE handle IS NOT NULL GROUP BY handle HAVING COUNT(DISTINCT user_id) = 1"
+            )
+        )
+
+    def historical_owner(self, handle: str) -> str | None:
+        """Resolve a single imported handle only if it has never changed hands."""
+        handle = handle.lstrip("@").lower()
+        owners = self.conn.execute(
+            "SELECT user_id FROM accounts WHERE lower(username) = ? UNION "
+            "SELECT user_id FROM account_history WHERE lower(username) = ? LIMIT 2",
+            (handle, handle),
+        ).fetchall()
+        return owners[0][0] if len(owners) == 1 else None
 
     def historical_profile(self, user_id: str) -> dict[str, Any]:
         """Best-known profile: latest merged row, backfilled from history if blank."""
@@ -489,7 +604,7 @@ class Store:
             "INSERT OR IGNORE INTO snapshot_members(snapshot_id, user_id) VALUES(?, ?)",
             [(sid, m) for m in ids],
         )
-        self.resolve_engagements()
+        self.resolve_pending_identities()
         return sid
 
     def latest_snapshot(self) -> dict[str, Any] | None:
@@ -517,16 +632,81 @@ class Store:
 
     # -- posts index -------------------------------------------------------
     def index_post(
-        self, post_id: str | None, author_id: str | None, author_username: str | None = None
+        self,
+        post_id: str | None,
+        author_id: str | None,
+        author_username: str | None = None,
+        *,
+        inferred: bool = False,
     ) -> None:
         if not post_id or (not author_id and not author_username):
             return
+        pid = str(post_id)
+        uid = str(author_id) if author_id else None
+        weak = inferred or not uid
+        updated = self.conn.execute(
+            "INSERT INTO posts_index(post_id,author_id,author_username,inferred) VALUES(?,?,?,?) "
+            "ON CONFLICT(post_id) DO UPDATE SET author_id=excluded.author_id, "
+            "author_username=excluded.author_username, inferred=excluded.inferred "
+            "WHERE excluded.author_id IS NOT NULL AND "
+            "(posts_index.author_id IS NULL OR (posts_index.inferred AND NOT excluded.inferred))",
+            (pid, uid, author_username, int(weak)),
+        )
+        if weak or not updated.rowcount:
+            return
+
+        # A post has one author. A timeline may supersede a URL-based guess
+        # even when the like or bookmark arrived in a different invocation.
         self.conn.execute(
-            "INSERT INTO posts_index(post_id, author_id, author_username) VALUES(?, ?, ?) "
-            "ON CONFLICT(post_id) DO UPDATE SET "
-            "author_id = COALESCE(posts_index.author_id, excluded.author_id), "
-            "author_username = COALESCE(posts_index.author_username, excluded.author_username)",
-            (str(post_id), str(author_id) if author_id else None, author_username),
+            "UPDATE account_posts SET user_id=? WHERE post_id=? AND user_id!=?", (uid, pid, uid)
+        )
+        for kind in ("like", "bookmark"):
+            self._correct_recipient(kind, pid, kind, uid)
+        refs = self.conn.execute(
+            "SELECT * FROM pending_references WHERE target_id=?", (pid,)
+        ).fetchall()
+        for ref in refs:
+            kind, own = ref["kind"], ref["post_id"]
+            self.conn.execute(
+                "DELETE FROM engagements WHERE source='posts' AND kind=? AND post_id=?",
+                (kind + "_unresolved", own),
+            )
+            if uid == ref["self_id"]:
+                self.conn.execute(
+                    "DELETE FROM engagements WHERE source='posts' AND kind=? AND post_id=?",
+                    (kind, own),
+                )
+            else:
+                self._correct_recipient(kind, own, "posts", uid)
+                self.add_engagement(
+                    kind, user_id=uid, post_id=own, source="posts", occurred_at=ref["occurred_at"]
+                )
+        if refs:
+            self.conn.execute("DELETE FROM pending_references WHERE target_id=?", (pid,))
+
+    def _correct_recipient(self, kind: str, post_id: str, source: str, uid: str) -> None:
+        """Correct a single-author event, merging any duplicates left by older clients."""
+        self.conn.execute(
+            "UPDATE OR IGNORE engagements SET user_id=? WHERE kind=? AND post_id=? "
+            "AND source=? AND user_id IS NOT ?",
+            (uid, kind, post_id, source, uid),
+        )
+        self.conn.execute(
+            "DELETE FROM engagements WHERE kind=? AND post_id=? AND source=? AND user_id IS NOT ? "
+            "AND EXISTS (SELECT 1 FROM engagements WHERE kind=? AND post_id=? AND source=? "
+            "AND user_id=?)",
+            (kind, post_id, source, uid, kind, post_id, source, uid),
+        )
+
+    def track_reference(
+        self, post_id: str, kind: str, target_id: str, self_id: str | None, when: str | None
+    ) -> None:
+        """Retain the target until an explicit author ID arrives."""
+        self.conn.execute(
+            "INSERT OR IGNORE INTO pending_references(post_id,kind,target_id,self_id,occurred_at) "
+            "SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM posts_index WHERE post_id=? "
+            "AND inferred=0 AND author_id IS NOT NULL)",
+            (post_id, kind, target_id, self_id, when, target_id),
         )
 
     def post_author(self, post_id: str) -> tuple[str | None, str | None] | None:
@@ -654,21 +834,53 @@ class Store:
             "AND username = ? AND kind = ? AND source = ? AND " + match,
             (handle, kind, source, *params),
         ).fetchone()
+        if not existing:
+            existing = self.conn.execute(
+                "SELECT user_id FROM engagements WHERE engagement_id IN "
+                "(SELECT engagement_id FROM engagement_aliases WHERE username = ?) "
+                "AND kind = ? AND source = ? AND " + match,
+                (handle, kind, source, *params),
+            ).fetchone()
         if existing:
             return existing["user_id"]
         account = self.account_by_username(handle)
         return account["user_id"] if account else None
 
     def resolve_engagements(self) -> None:
-        """Bind handle-only events after a complete profile batch, skipping ambiguous names."""
+        """Compatibility entry point for callers importing profiles directly."""
+        self.resolve_pending_identities()
+
+    def resolve_pending_identities(self) -> None:
+        """Bind imported facts after a complete profile batch, skipping ambiguous names."""
         rows = self.conn.execute(
             "SELECT * FROM engagements WHERE user_id IS NULL AND username IS NOT NULL"
         ).fetchall()
-        if rows:
-            owners = self.unique_handles()
-            for row in rows:
-                if uid := owners.get(row["username"].lower()):
-                    self._bind_engagement(row, uid)
+        pending = self.conn.execute(
+            "SELECT decision_id, username FROM decisions "
+            "WHERE user_id IS NULL AND username IS NOT NULL"
+        ).fetchall()
+        saves = self.conn.execute(
+            "SELECT save_id, username FROM readwise_saves "
+            "WHERE user_id IS NULL AND username IS NOT NULL"
+        ).fetchall()
+        if not rows and not pending and not saves:
+            return
+        owners = self.historical_handles()
+        for row in rows:
+            if uid := owners.get(row["username"].lower()):
+                self._bind_engagement(row, uid)
+        for row in pending:
+            if uid := owners.get(row["username"].lower()):
+                self.conn.execute(
+                    "UPDATE OR IGNORE decisions SET user_id=? WHERE decision_id=?",
+                    (uid, row["decision_id"]),
+                )
+        for row in saves:
+            if uid := owners.get(row["username"].lower()):
+                self.conn.execute(
+                    "UPDATE readwise_saves SET user_id=?, resolved_by='handle' WHERE save_id=?",
+                    (uid, row["save_id"]),
+                )
 
     def _bind_engagement(self, row: sqlite3.Row, uid: str) -> None:
         post, kind, when = row["post_id"], row["kind"], row["occurred_at"]
@@ -690,13 +902,24 @@ class Store:
 
     def _remember_handle(self, uid: str, username: str, kind: str, post: str, source: str) -> bool:
         """Keep the original handle when a second export supplied only the ID."""
-        return bool(
+        row = self.conn.execute(
+            "SELECT engagement_id, username FROM engagements "
+            "WHERE user_id=? AND kind=? AND post_id=? AND source=?",
+            (uid, kind, post, source),
+        ).fetchone()
+        if row is None:
+            return False
+        if not row["username"]:
             self.conn.execute(
-                "UPDATE engagements SET username = COALESCE(username, ?) "
-                "WHERE user_id = ? AND kind = ? AND post_id = ? AND source = ?",
-                (username, uid, kind, post, source),
-            ).rowcount
-        )
+                "UPDATE engagements SET username=? WHERE engagement_id=?",
+                (username, row["engagement_id"]),
+            )
+        elif row["username"] != username:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO engagement_aliases VALUES(?, ?)",
+                (row["engagement_id"], username),
+            )
+        return True
 
     def add_engagement(
         self,
@@ -764,15 +987,18 @@ class Store:
             "INSERT INTO readwise_saves(source_key, origin, user_id, username, author_name, "
             "author_domain, saved_at, resolved_by) VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(source_key, origin) DO UPDATE SET "
-            "user_id = COALESCE(excluded.user_id, readwise_saves.user_id), "
-            "username = COALESCE(excluded.username, readwise_saves.username), "
+            "user_id = CASE WHEN excluded.resolved_by = 'user_id' THEN excluded.user_id "
+            "ELSE COALESCE(readwise_saves.user_id, excluded.user_id) END, "
+            "resolved_by = CASE WHEN excluded.resolved_by = 'user_id' "
+            "OR readwise_saves.user_id IS NULL THEN excluded.resolved_by ELSE resolved_by END, "
+            "username = COALESCE(readwise_saves.username, excluded.username), "
             "saved_at = MIN(COALESCE(readwise_saves.saved_at, excluded.saved_at), "
             "COALESCE(excluded.saved_at, readwise_saves.saved_at))",
             (
                 source_key,
                 origin,
                 str(user_id) if user_id else None,
-                username.lower() if username else None,
+                username.lstrip("@").lower() if username else None,
                 author_name,
                 author_domain,
                 saved_at,
@@ -793,22 +1019,37 @@ class Store:
         decided_at: str | None = None,
         wave: str | None = None,
         note: str | None = None,
-    ) -> None:
+    ) -> bool:
         if user_id is None and username:
-            acct = self.account_by_username(username)
-            user_id = acct["user_id"] if acct else None
+            user_id = self.historical_owner(username)
+        username = username.lstrip("@").lower() if username else None
+        # A tied correction must sort after the prior label even if the same
+        # choice already occurred earlier at this timestamp.
+        family = ("keep", "cut", "approved_cut")
+        kinds = family if decision in family else (decision,)
+        previous = self.conn.execute(
+            "SELECT decision FROM decisions WHERE user_id IS ? AND decided_at IS ? "
+            "AND (? IS NOT NULL OR username IS ?) "
+            f"AND decision IN ({','.join('?' * len(kinds))}) ORDER BY decision_id DESC LIMIT 1",
+            (user_id, decided_at, user_id, username, *kinds),
+        ).fetchone()
+        if previous and previous["decision"] == decision:
+            return False
         self.conn.execute(
-            "INSERT OR IGNORE INTO decisions(user_id, username, decision, decided_at, wave, note) "
-            "VALUES(?, ?, ?, ?, ?, ?)",
+            "INSERT INTO decisions(user_id, username, decision, decided_at, wave, note) "
+            "VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(user_id,username,decision,decided_at) "
+            "DO UPDATE SET decision_id=excluded.decision_id, "
+            "wave=excluded.wave, note=excluded.note",
             (
                 str(user_id) if user_id is not None else None,
-                username.lstrip("@").lower() if username else None,
+                username,
                 decision,
                 decided_at,
                 wave,
                 note,
             ),
         )
+        return True
 
     def decisions(self) -> list[dict[str, Any]]:
         return [
@@ -819,6 +1060,20 @@ class Store:
         ]
 
     # -- judge / scores ----------------------------------------------------
+    def judge_targets(self, run_id: str) -> dict[str, str] | None:
+        """An empty export is distinct from a run without any exports."""
+        row = self.conn.execute(
+            "SELECT targets_json FROM judge_exports WHERE run_id=?", (run_id,)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def record_judge_export(self, run_id: str, targets: dict[str, str]) -> None:
+        # A run can be exported in separate batches, e.g. one per bucket.
+        combined = (self.judge_targets(run_id) or {}) | targets
+        self.conn.execute(
+            "INSERT OR REPLACE INTO judge_exports VALUES(?, ?)", (run_id, json.dumps(combined))
+        )
+
     def save_judge_label(
         self, user_id: str, run_id: str, labels: dict[str, Any], reason: str | None
     ) -> None:
@@ -864,10 +1119,20 @@ class Store:
         )
 
     def scores(self, run_id: str) -> list[dict[str, Any]]:
+        from .policy import ASK, LIKELY_CUT, MIN_REVIEW_POSTS
+
+        if not self.has_run(run_id):
+            raise ValueError(f"Unknown score run: {run_id}")
         out = []
         for r in self.conn.execute("SELECT * FROM scores WHERE run_id = ?", (run_id,)):
             d = dict(r)
             d["features"] = json.loads(d.pop("features_json") or "{}")
+            f = d["features"]
+            f.setdefault(
+                "needs_posts",
+                d["bucket"] in {ASK, LIKELY_CUT}
+                and (f.get("cached_post_count") or 0) < MIN_REVIEW_POSTS,
+            )
             out.append(d)
         return out
 
@@ -878,12 +1143,15 @@ class Store:
         self.set_meta("scores_stale", "1")
 
     def save_run(self, run_id: str, metadata: dict[str, Any]) -> None:
+        metadata = {**metadata, "schema_version": SCHEMA_VERSION}
         self.conn.execute(
             "INSERT INTO score_runs(run_id, metadata_json) VALUES(?, ?)",
             (run_id, json.dumps(metadata)),
         )
-        self.set_meta("latest_run_id", run_id)
-        self.set_meta("scores_stale", "0")
+        self.set_meta("latest_report_id", run_id)
+        if not metadata.get("mock"):
+            self.set_meta("latest_run_id", run_id)
+            self.set_meta("scores_stale", "0")
 
     def run_metadata(self, run_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -924,6 +1192,12 @@ class Store:
             handle = key.removeprefix("@").lower()
             account = self.account_by_username(handle)
             key = account["user_id"] if account else "handle:" + handle
+        return self.queue_by_id(key)
+
+    def queue_by_id(self, key: str) -> dict[str, Any] | None:
+        """A resolved queue key must never be interpreted again as a handle."""
+        if not valid_user_id(key) and not key.startswith("handle:"):
+            raise ValueError("Invalid queue account ID")
         row = self.conn.execute(
             "SELECT q.*, lower(a.username) AS current_handle FROM unfollow_queue q "
             "LEFT JOIN accounts a ON a.user_id = q.user_id WHERE q.user_id = ?",
@@ -950,6 +1224,8 @@ class Store:
         """Enqueue an approved account. Returns 'added', 'requeued' or 'already_pending'."""
         now = now or utcnow()
         user_id = str(user_id)
+        if not valid_user_id(user_id) and not user_id.startswith("handle:"):
+            raise ValueError("Invalid queue account ID")
         handle = handle.lstrip("@").lower() if handle else None
         if handle and not user_id.startswith("handle:"):
             # Only a new explicit approval can supersede an unresolved placeholder.
@@ -987,16 +1263,15 @@ class Store:
             "SELECT q.*, lower(a.username) AS current_handle, r.reservation_id, r.expires_at "
             "FROM unfollow_queue q LEFT JOIN accounts a ON a.user_id = q.user_id "
             "LEFT JOIN queue_reservations r ON r.user_id = q.user_id "
-            "WHERE (? IS NULL OR q.status = ?) ORDER BY q.added_at, q.user_id",
-            (selected, selected),
+            + ("WHERE q.status = ? " if selected else "")
+            + "ORDER BY q.added_at, q.user_id",
+            (selected,) if selected else (),
         )
         return [self._queue_row(r) for r in rows]
 
     def queue_counts(self) -> dict[str, int]:
         counts = {"pending": 0, "done": 0, "skipped": 0, "removed": 0}
-        for r in self.conn.execute(
-            "SELECT status, COUNT(*) AS n FROM unfollow_queue GROUP BY status"
-        ):
+        for r in self.conn.execute("SELECT status, n FROM queue_totals"):
             counts[r["status"]] = int(r["n"])
         return counts
 
@@ -1049,30 +1324,30 @@ class Store:
         occurred_at: str | None = None,
         detail: str | None = None,
     ) -> None:
+        if occurred_at is not None and parse_event_time(occurred_at) is None:
+            raise ValueError("Invalid queue event timestamp")
         self.conn.execute(
             "INSERT INTO unfollow_events(event_type, user_id, handle, occurred_at, detail) "
             "VALUES(?, ?, ?, ?, ?)",
             (event_type, user_id, handle, occurred_at or utcnow(), detail),
         )
 
-    def budget_events(self, event_type: str, since: str | None = None) -> list[dict[str, Any]]:
-        """Read only recent events, or the latest time including ties for a cooldown."""
-        # Compare absolute times so offsets do not break chronological ordering.
-        # Include the boundary for exact checks in Python and retain legacy time
-        # formats that SQLite cannot parse.
-        cutoff = (
-            "julianday(?)"
-            if since is not None
-            else f"(SELECT MAX({EVENT_TIME_SQL}) FROM unfollow_events WHERE event_type = ?)"
+    def budget_events(self, event_type: str, since: str | None = None) -> Iterable[sqlite3.Row]:
+        """Yield unindexed legacy times first, then indexed times newest first.
+
+        The caller can stop at the newest valid indexed cooldown. SQLite accepts
+        some invalid calendar dates, so selecting MAX alone can hide a valid row.
+        """
+        query = (
+            f"SELECT occurred_at, detail, {EVENT_TIME_SQL} AS stamp "
+            "FROM unfollow_events WHERE event_type = ? AND "
         )
-        rows = self.conn.execute(
-            "SELECT occurred_at, detail FROM unfollow_events WHERE event_type = ? "
-            f"AND {EVENT_TIME_SQL} >= {cutoff} UNION ALL "
-            "SELECT occurred_at, detail FROM unfollow_events WHERE event_type = ? "
-            f"AND {EVENT_TIME_SQL} IS NULL",
-            (event_type, since if since is not None else event_type, event_type),
+        yield from self.conn.execute(query + f"{EVENT_TIME_SQL} IS NULL", (event_type,))
+        condition = "IS NOT NULL" if since is None else ">= julianday(?)"
+        yield from self.conn.execute(
+            query + f"{EVENT_TIME_SQL} {condition} ORDER BY {EVENT_TIME_SQL} DESC",
+            (event_type,) if since is None else (event_type, since),
         )
-        return [dict(r) for r in rows]
 
     def queue_events(self, event_type: str | None = None) -> list[dict[str, Any]]:
         if event_type is None:
@@ -1101,6 +1376,7 @@ class Store:
             "engagements",
             "readwise_saves",
             "decisions",
+            "judge_exports",
             "judge_labels",
             "scores",
             "meta",

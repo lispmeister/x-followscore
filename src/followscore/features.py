@@ -29,6 +29,8 @@ input. Fetching more posts can change a score only through what the posts say.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -239,6 +241,23 @@ class AccountFeatures:
         }
 
 
+def feature_signature(cfg: Config) -> str:
+    """Include feature semantics that can change without renaming columns."""
+    spec = {
+        "extractor": 1,
+        "pillars": [(g.name, g.weight, g.patterns) for g in cfg.pillars],
+        "off_topic": [(g.name, g.weight, g.patterns) for g in cfg.off_topic],
+        "archetypes": [
+            (key, cfg.archetype_patterns[key].pattern if key in cfg.archetype_patterns else None)
+            for key in cfg.archetype_priority
+        ],
+        "signals": cfg.policy["signals"],
+        "affinity": cfg.policy["affinity"],
+        "recency": cfg.policy["recency"],
+    }
+    return hashlib.sha256(json.dumps(spec, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def model_feature_names(cfg: Config) -> list[str]:
     names = [f"pillar:{g.name}" for g in cfg.pillars]
     names += [f"off_topic:{g.name}" for g in cfg.off_topic]
@@ -288,10 +307,9 @@ def model_vector(f: AccountFeatures, cfg: Config) -> list[float]:
 
 def latest_decisions(store: Store) -> dict[str, dict[str, Any]]:
     """Latest decision per account (by user_id), plus never_touch / known flags."""
-    handle_to_id = store.unique_handles()
     out: dict[str, dict[str, Any]] = {}
     for d in store.decisions():
-        uid = d["user_id"] or (handle_to_id.get((d["username"] or "").lower()))
+        uid = d["user_id"]
         if not uid:
             continue
         slot = out.setdefault(
@@ -310,6 +328,8 @@ def latest_decisions(store: Store) -> dict[str, dict[str, Any]]:
             continue
         if kind == "known_identity":
             slot["known_identity"] = True
+            continue
+        if kind not in {"keep", "cut", "approved_cut"}:
             continue
         if kind == "keep":
             slot["kept_ever"] = True
@@ -332,7 +352,7 @@ def build_features(
     saves = deduplicated_save_counts(store)
     decisions = latest_decisions(store)
     posts_by_user = store.account_posts_by_user(ids)
-    handle_to_id = store.unique_handles()
+    handle_to_id = store.historical_handles()
     eng: dict[str, dict[str, Any]] = {}
     for e in store.engagements():
         uid = e["user_id"] or handle_to_id.get((e["username"] or "").lower())

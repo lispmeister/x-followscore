@@ -234,6 +234,17 @@ def test_cold_start_doctor_needs_posts_judge_decide_and_next_batch(
     assert np_out["total_flagged"] >= 1
     assert all(a["cached_posts"] < 3 for a in np_out["accounts"])
 
+    # Complete the post-first loop before judging the account.
+    posts_path = tmp_path / "more.json"
+    posts_path.write_text(
+        json.dumps(
+            [{"id": f"540{i}", "author_id": "106", "text": f"fixture note {i}"} for i in range(3)]
+        )
+    )
+    assert main([*base, "ingest", "--account-posts", str(posts_path)]) == 0
+    assert main([*base, "score", "--run-id", "with-posts"]) == 0
+    capsys.readouterr()
+
     # judge-export produces JSON with recent_posts field
     assert (
         main(
@@ -259,7 +270,8 @@ def test_cold_start_doctor_needs_posts_judge_decide_and_next_batch(
         {
             "results": [
                 {
-                    "handle": "frank_cryptic",
+                    "user_id": je["accounts"][0]["user_id"],
+                    "evidence_id": je["accounts"][0]["evidence_id"],
                     "topic_pillars": ["ai_ml"],
                     "archetype": "builder_researcher",
                     "affinity": "A0",

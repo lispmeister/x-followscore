@@ -64,6 +64,10 @@ def test_ingest_and_score_synthetic_accounts(tmp_path):
 
 def test_budget_ignores_archived_events(store):
     size = 50000 if LARGE else 5000
+    store.conn.executemany(
+        "INSERT INTO unfollow_queue(user_id,status,added_at,updated_at) VALUES(?,'done',?,?)",
+        ((str(900000 + i), NOW.isoformat(), NOW.isoformat()) for i in range(size)),
+    )
     for i in range(size):
         store.queue_add_event(
             "unfollowed" if i % 20 else "rate_limited",
@@ -90,7 +94,11 @@ def test_budget_ignores_archived_events(store):
         elapsed = perf_counter() - start
     finally:
         store.conn.set_progress_handler(None, 0)
-    print(f"{size} archived events, budget {elapsed:.4f}s, {steps} SQLite instructions")
+    print(
+        f"{size} archived events and {size} completed queue rows, "
+        f"budget {elapsed:.4f}s, {steps} SQLite instructions"
+    )
+    assert status["done"] == size
     assert status["unfollowed_last_15m"] == status["unfollowed_last_60m"] == 1
     assert status["last_rate_limited"]["detail"] == "latest"
     assert status["backoff_until"] == (NOW + timedelta(minutes=175)).isoformat()

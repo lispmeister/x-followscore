@@ -14,8 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Queue completion rejects stale reservation IDs. Pass the ID from `queue next` to
   `queue done --reservation-id` when a reservation is reissued. Budget checks use
   an index to skip archived events.
-- Schema version 5 upgrades run in a single transaction, repair duplicate engagements
+- Schema version 6 upgrades run in a single transaction, repair duplicate engagements
   and preserve active reservations. This release refuses to modify newer schemas.
+- Reserved completions require numeric account IDs. Queue status uses a consistent
+  snapshot and maintained counts. Invalid policies and dates cannot hide active limits.
+- Imports retain per-field profile history, bind decisions and saves across renames,
+  and repair weak author matches when a timeline supplies an explicit account ID.
+  The final confirmed label wins for corrections with the same timestamp.
+- Judge exports require three post texts. Verdicts track the exported account and
+  post excerpts. Mock and legacy runs stay out of actionable review.
+- Model files are validated and replaced atomically. Changes to feature definitions
+  trigger cold-start scoring until retraining.
 - Queue approvals keep account IDs across handle changes and parse complete CSV records.
   Concurrent callers reserve distinct accounts and capacity for 15 minutes. Completion
   logs, decisions and status changes commit together.

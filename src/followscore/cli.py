@@ -36,7 +36,9 @@ from .config import (
     load_config,
 )
 from .features import (
+    AccountFeatures,
     build_features,
+    feature_signature,
     latest_decisions,
     model_feature_names,
     model_vector,
@@ -44,6 +46,7 @@ from .features import (
 )
 from .identity import handle_token, identifier
 from .ingest import (
+    STATUS_MAP,
     ingest_account_posts,
     ingest_activity,
     ingest_decisions,
@@ -63,13 +66,22 @@ from .judge import (
     MockJudge,
     account_summary,
     build_rubric_prompt,
+    evidence_id,
     parse_judge_response,
     run_judge,
     select_few_shots,
 )
 from .model import LogisticModel, cross_validate
 from .policy import ASK, LIKELY_CUT, MIN_REVIEW_POSTS, classify, following_count, plan_cuts
-from .queue import budget, mark_done, public_row, read_target_file, reserve_next, resolve_target
+from .queue import (
+    budget,
+    execution_policy,
+    mark_done,
+    public_row,
+    read_target_file,
+    reserve_next,
+    resolve_target,
+)
 from .report import render_markdown, sort_scores, write_csv, write_markdown
 from .store import Store, utcnow
 
@@ -202,6 +214,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     min_per_class = int(cfg.policy_get("model", "min_labels_per_class", default=10))
     metrics = cross_validate(x, y, names, sample_weight=w, l2=l2, folds=folds, seed=seed)
     model = LogisticModel(feature_names=names, l2=l2).fit(x, y, w)
+    model.feature_signature = feature_signature(cfg)
     model.metrics = {k: v for k, v in metrics.items() if k not in {"oof", "calibration"}}
     model_path = data / "model.json"
     model.save(model_path)
@@ -223,9 +236,14 @@ def _active_model(data: Path, cfg: Config, store: Store) -> tuple[LogisticModel 
     path = data / "model.json"
     if not path.is_file():
         return None, "model.json is missing"
-    model = LogisticModel.load(path)
+    try:
+        model = LogisticModel.load(path)
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
+        return None, f"Invalid model.json ({exc})"
     if model.feature_names != model_feature_names(cfg):
         return None, "model.json feature schema differs from current config"
+    if model.feature_signature != feature_signature(cfg):
+        return None, "model.json feature definitions differ from current config"
     minimum = int(cfg.policy_get("model", "min_labels_per_class"))
     if not model.training_counts or min(model.training_counts) < minimum:
         return None, f"model lacks evidence of {minimum} training labels per class"
@@ -233,6 +251,56 @@ def _active_model(data: Path, cfg: Config, store: Store) -> tuple[LogisticModel 
     if min(labels["keep"], labels["cut"] + labels["approved_cut"]) < minimum:
         return None, f"fewer than {minimum} current labels per class"
     return model, None
+
+
+def _judge_inputs(
+    store: Store,
+    labels: dict[str, dict[str, Any]],
+    features: dict[str, AccountFeatures],
+    run_id: str | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Check account identity and the judged post excerpts before saving labels."""
+    scored = {s["user_id"]: s["features"] for s in store.scores(run_id)} if run_id else {}
+    if run_id and (store.run_metadata(run_id) or {}).get("mock"):
+        raise ValueError("Mock scores are for reports only. Run 'followscore score' first.")
+    exported = store.judge_targets(run_id) if run_id else None
+    owners = store.historical_handles()
+    accepted = {}
+    unresolved = []
+    for key, label in labels.items():
+        uid, handle = identifier(key)
+        if handle:
+            uid = owners.get(handle)
+        if not uid or uid not in features or (run_id and uid not in scored):
+            unresolved.append(key)
+            continue
+        previous = scored.get(uid, {})
+        name = label.get("handle") or label.get("username") or handle
+        if (
+            name
+            and str(name).lstrip("@").lower()
+            != (previous.get("username") or features[uid].username).lower()
+        ):
+            raise ValueError(f"Conflicting judge identity for {key}")
+        if label.get("user_id") is not None and str(label["user_id"]) != uid:
+            raise ValueError(f"Conflicting judge ID for {key}")
+        recent = features[uid].recent_posts
+        if len(recent) < MIN_REVIEW_POSTS:
+            raise ValueError(f"Insufficient posts to judge {key}. Run needs-posts and rescore.")
+        if exported is not None and uid not in exported:
+            unresolved.append(key)
+            continue
+        expected = evidence_id(uid, recent)
+        if (
+            (previous and previous.get("recent_posts") != recent)
+            or (exported is not None and exported[uid] != expected)
+            or label.get("evidence_id", expected if exported is None else None) != expected
+        ):
+            raise ValueError(f"Stale judge evidence for {key}. Rescore and export again.")
+        if uid in accepted:
+            raise ValueError(f"Multiple judge verdicts for {uid}")
+        accepted[uid] = {**label, "user_id": uid, "evidence_id": expected}
+    return accepted, unresolved
 
 
 def cmd_score(args: argparse.Namespace) -> int:
@@ -251,7 +319,14 @@ def cmd_score(args: argparse.Namespace) -> int:
             )
         feats = build_features(store, cfg)
         # Load previously imported judge labels as baseline, then overlay --judge / --judge-labels.
-        judge_out: dict[str, dict[str, Any]] = store.judge_labels()
+        saved_labels = store.judge_labels()
+        judge_out = {
+            uid: label
+            for uid, label in saved_labels.items()
+            if uid in feats
+            and len(feats[uid].recent_posts) >= MIN_REVIEW_POSTS
+            and label.get("evidence_id") == evidence_id(uid, feats[uid].recent_posts)
+        }
         if args.judge == "mock":
             all_feats = build_features(
                 store, cfg, account_ids=store.ever_followed_ids() | set(feats)
@@ -264,11 +339,12 @@ def cmd_score(args: argparse.Namespace) -> int:
             judge_out.update(mock_out)
         elif args.judge_labels:
             parsed = parse_judge_response(Path(args.judge_labels).read_text(encoding="utf-8"))
-            for key, lab in parsed.items():
-                uid, _ = _resolve_user_id(store, key)
-                if uid in feats:
-                    judge_out[uid] = lab
-                    store.save_judge_label(uid, run_id, lab, lab.get("reason"))
+            accepted, unresolved = _judge_inputs(store, parsed, feats, store.latest_run_id())
+            if unresolved:
+                raise ValueError("Unresolved judge targets: " + ", ".join(unresolved))
+            for uid, lab in accepted.items():
+                judge_out[uid] = lab
+                store.save_judge_label(uid, run_id, lab, lab.get("reason"))
 
         probs: dict[str, float | None] = {}
         if model is not None and feats:
@@ -307,7 +383,9 @@ def cmd_score(args: argparse.Namespace) -> int:
         "run_id": run_id,
         "cold_start": cold_start,
         "scored": len(verdicts),
+        "mock": args.judge == "mock",
         "judge_labels_used": sum(1 for uid in feats if uid in judge_out),
+        "stale_judge_labels": len((saved_labels.keys() & feats.keys()) - judge_out.keys()),
         "buckets": counts,
         "plan": {
             "following_count": plan["following_count"],
@@ -326,7 +404,7 @@ def cmd_score(args: argparse.Namespace) -> int:
 def cmd_report(args: argparse.Namespace) -> int:
     data, store, _ = _open(args)
     with store:
-        run_id = args.run_id or store.latest_run_id()
+        run_id = args.run_id or store.get_meta("latest_report_id") or store.latest_run_id()
         if not run_id:
             print("No scored run found. Run 'followscore score' first.", file=sys.stderr)
             return 2
@@ -350,13 +428,14 @@ def cmd_report(args: argparse.Namespace) -> int:
         ),
         out_dir / f"{run_id}.md",
     )
-    csv_path = write_csv(scores, out_dir / f"{run_id}.csv")
+    csv_path = write_csv(scores, out_dir / f"{run_id}.csv", mock=metadata.get("mock", False))
     print(
         json.dumps(
             {
                 "run_id": run_id,
                 "cold_start": cold_start,
                 "markdown": str(md_path),
+                "mock": metadata.get("mock", False),
                 "csv": str(csv_path),
             },
             indent=2,
@@ -402,6 +481,8 @@ def cmd_needs_posts(args: argparse.Namespace) -> int:
             print("No scored run found. Run 'followscore score' first.", file=sys.stderr)
             return 2
         scores = store.scores(run_id)
+        if (store.run_metadata(run_id) or {}).get("mock"):
+            raise ValueError("Mock scores are for reports only. Run 'followscore score' first.")
         posts_map = store.account_posts_by_user(s["user_id"] for s in scores)
 
     candidates: list[dict[str, Any]] = []
@@ -462,21 +543,34 @@ def cmd_judge_export(args: argparse.Namespace) -> int:
     wanted_buckets = set(_split_csv_args([args.bucket])) if args.bucket else {ASK}
     limit = int(args.limit)
     with store:
+        store.conn.execute("BEGIN IMMEDIATE")
         run_id = args.run_id or store.latest_run_id()
+        if not run_id:
+            raise ValueError("No scored run found. Run 'followscore score' first.")
+        _check_review_run(store, run_id)
         feats = build_features(store, cfg)
         all_feats = build_features(store, cfg, account_ids=store.ever_followed_ids() | set(feats))
-        if run_id:
-            scores = store.scores(run_id)
-            selected_scores = [s for s in scores if s["bucket"] in wanted_buckets]
-            selected_scores.sort(
-                key=lambda s: abs((s["keep_prob"] if s["keep_prob"] is not None else 0.5) - 0.5)
-            )
-            uids = [s["user_id"] for s in selected_scores if s["user_id"] in feats]
-        else:
-            uids = sorted(feats)
-        accounts = [feats[u] for u in uids if feats[u].recent_posts][:limit]
+        selected_scores = [
+            s
+            for s in store.scores(run_id)
+            if s["bucket"] in wanted_buckets
+            and s["user_id"] in feats
+            and len(feats[s["user_id"]].recent_posts) >= MIN_REVIEW_POSTS
+        ]
+        selected_scores.sort(
+            key=lambda s: abs((s["keep_prob"] if s["keep_prob"] is not None else 0.5) - 0.5)
+        )
+        accounts = []
+        for s in selected_scores[:limit]:
+            account = feats[s["user_id"]]
+            if s["features"].get("recent_posts") != account.recent_posts:
+                raise ValueError("Post evidence changed. Run 'followscore score' again.")
+            accounts.append(account)
         targets = {a.user_id for a in accounts}
         shots = select_few_shots({k: f for k, f in all_feats.items() if k not in targets})
+        store.record_judge_export(
+            run_id, {a.user_id: evidence_id(a.user_id, a.recent_posts) for a in accounts}
+        )
 
     pillars = [g.name for g in cfg.pillars]
     if args.format == "json":
@@ -516,16 +610,15 @@ def cmd_judge_import(args: argparse.Namespace) -> int:
     else:
         raw = Path(args.path).read_text(encoding="utf-8")
     parsed = parse_judge_response(raw)
-    _, store, _ = _open(args)
+    _, store, cfg = _open(args)
     imported = 0
     unresolved: list[str] = []
     with store:
-        run_id = args.run_id or store.latest_run_id() or "imported"
-        for key, lab in parsed.items():
-            uid, _ = _resolve_user_id(store, key)
-            if not uid:
-                unresolved.append(key)
-                continue
+        store.conn.execute("BEGIN IMMEDIATE")
+        run_id = args.run_id or store.latest_run_id()
+        accepted, unresolved = _judge_inputs(store, parsed, build_features(store, cfg), run_id)
+        run_id = run_id or "imported"
+        for uid, lab in accepted.items():
             store.save_judge_label(uid, run_id, lab, lab.get("reason"))
             imported += 1
         if imported:
@@ -556,18 +649,10 @@ def cmd_decide(args: argparse.Namespace) -> int:
     if args.json_stdin:
         payload = json.loads(sys.stdin.read())
         if isinstance(payload, dict):
-            key_map = {
-                "keep": "keep",
-                "kept": "keep",
-                "cut": "cut",
-                "unfollow": "cut",
-                "never_touch": "never_touch",
-                "never-touch": "never_touch",
-                "known": "known_identity",
-                "known_identity": "known_identity",
-            }
             for k, vals in payload.items():
-                dec = key_map.get(str(k).lower())
+                dec = STATUS_MAP.get(str(k).strip().lower())
+                if dec is None:
+                    raise ValueError(f"Unknown decision: {k}")
                 if dec and isinstance(vals, list):
                     for h in vals:
                         items.append((str(h), dec, note))
@@ -576,7 +661,9 @@ def cmd_decide(args: argparse.Namespace) -> int:
                 if isinstance(entry, dict):
                     name = entry.get("handle") or entry.get("username")
                     h = entry.get("user_id") or (handle_token(name) if name else None)
-                    dec = entry.get("decision")
+                    dec = STATUS_MAP.get(str(entry.get("decision")).strip().lower())
+                    if not dec:
+                        raise ValueError("Unknown or missing decision")
                     if h and dec:
                         items.append((str(h), str(dec), entry.get("note") or note))
 
@@ -593,7 +680,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
             uid, uname = _resolve_user_id(store, handle_or_id)
             if not uid and not uname:
                 continue
-            store.add_decision(
+            changed = store.add_decision(
                 decision,
                 user_id=uid,
                 username=uname,
@@ -601,7 +688,8 @@ def cmd_decide(args: argparse.Namespace) -> int:
                 wave=wave,
                 note=item_note,
             )
-            counts[decision] += 1
+            if changed:
+                counts[decision] += 1
             if decision == "known_identity":
                 store.invalidate_scores()
             elif uid and decision in {"keep", "cut", "approved_cut"}:
@@ -632,11 +720,22 @@ def _queue_targets(args: argparse.Namespace, store: Store) -> list[str]:
     return out
 
 
-def _emit(payload: dict[str, Any], as_json: bool, lines: list[str]) -> None:
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print("\n".join(lines))
+def _emit_queue(
+    payload: dict[str, Any], as_json: bool, lines: list[str], *, transaction: Store | None = None
+) -> None:
+    """Prepare output before committing, and distinguish a failed delivery from rollback."""
+    text = json.dumps(payload, indent=2, allow_nan=False) if as_json else "\n".join(lines)
+    if transaction is not None:
+        transaction.commit()
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError) as exc:
+        if transaction is not None:
+            raise ValueError(
+                "Queue transaction committed but output failed. Check queue list and status "
+                "before retrying."
+            ) from exc
+        raise
 
 
 def _label(row: dict[str, Any]) -> str:
@@ -650,8 +749,11 @@ def cmd_queue(args: argparse.Namespace) -> int:
     action = args.queue_command
     as_json = bool(getattr(args, "json", False))
     with store:
-        if action == "add":
+        if action in {"add", "next", "done", "remove", "rate-limit"}:
+            execution_policy(cfg.policy)
+        if action in {"add", "remove"}:
             store.conn.execute("BEGIN IMMEDIATE")
+        if action == "add":
             counts: Counter[str] = Counter()
             items = []
             for target in _queue_targets(args, store):
@@ -661,14 +763,14 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 result = store.queue_add(key, handle, note=args.note, approved_by=args.approved_by)
                 counts[result] += 1
                 items.append({"input": target, "user_id": key, "handle": handle, "result": result})
-            store.commit()
             payload = {"queued": dict(counts), "total": len(items), "items": items}
             payload["status"] = budget(store, cfg.policy)
-            _emit(
+            _emit_queue(
                 payload,
                 as_json,
                 [f"{_label(i)}: {i['result']}" for i in items]
                 + [f"pending: {payload['status']['pending']}"],
+                transaction=store,
             )
             return 0
 
@@ -682,7 +784,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 row["reservation_id"] = item["reservation_id"]
                 rows.append(row)
             payload = {"status": args.status, "count": len(rows), "items": rows}
-            _emit(
+            _emit_queue(
                 payload,
                 as_json,
                 [
@@ -695,7 +797,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
         if action == "status":
             payload = budget(store, cfg.policy)
-            _emit(
+            _emit_queue(
                 payload,
                 as_json,
                 [
@@ -714,7 +816,6 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
         if action == "next":
             b, rows, expires_at = reserve_next(store, cfg.policy, args.limit)
-            store.commit()
             payload = {
                 "reserved_until": expires_at,
                 "reservation_id": rows[0]["reservation_id"] if rows else None,
@@ -728,7 +829,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 "min_delay_seconds": b["limits"]["min_delay_seconds"],
                 "max_delay_seconds": b["limits"]["max_delay_seconds"],
             }
-            lines = [f"{_label(r)}" for r in rows]
+            lines = [f"{_label(r)} ({r['user_id']})" for r in rows]
             if expires_at:
                 lines.append(
                     f"reserved until {expires_at} (reservation ID {payload['reservation_id']})"
@@ -742,21 +843,34 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 f"use a random delay of {payload['min_delay_seconds']}-"
                 f"{payload['max_delay_seconds']} seconds between unfollows"
             )
-            _emit(payload, as_json, lines)
+            _emit_queue(payload, as_json, lines, transaction=store)
             return 0
 
         if action == "done":
             now = utcnow()
             done, missing, not_pending = [], [], []
             for target in _queue_targets(args, store):
+                # Lock before resolving a mutable handle. For numeric IDs, mark_done
+                # takes the lock and rechecks the reservation immediately before writing.
+                handle = identifier(target)[1]
+                if handle and not store.conn.in_transaction:
+                    store.conn.execute("BEGIN IMMEDIATE")
                 key, _ = resolve_target(store, target)
-                row = store.queue_find(key) if key else None
+                row = store.queue_by_id(key) if key else None
                 if row is None:
                     missing.append(target)
                     continue
                 if row["status"] != "pending":
                     not_pending.append({"input": target, "status": row["status"]})
                     continue
+                if handle and (
+                    args.reservation_id
+                    or row["reservation_count"]
+                    or (not key.startswith("handle:") and store.historical_owner(handle) != key)
+                ):
+                    raise ValueError(
+                        "Complete reserved or renamed accounts by numeric user ID from queue next."
+                    )
                 completed = mark_done(
                     store,
                     row,
@@ -768,9 +882,8 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 if completed:
                     done.append(completed)
                 else:
-                    latest = store.queue_find(row["user_id"])
+                    latest = store.queue_by_id(row["user_id"])
                     not_pending.append({"input": target, "status": latest["status"]})
-            store.commit()
             payload = {
                 "done": done,
                 "count": len(done),
@@ -779,29 +892,30 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 "not_pending": not_pending,
                 "status": budget(store, cfg.policy),
             }
-            _emit(
+            _emit_queue(
                 payload,
                 as_json,
                 [f"done: {_label(r)}" for r in done]
                 + [f"not in queue: {m}" for m in missing]
                 + [f"not pending: {m['input']} ({m['status']})" for m in not_pending]
                 + [f"allowed_now: {payload['status']['allowed_now']}"],
+                transaction=store,
             )
             return 0 if not missing else 1
 
         if action == "rate-limit":
             now = utcnow()
             store.queue_add_event("rate_limited", occurred_at=now, detail=args.detail)
-            store.commit()
             payload = {"recorded": "rate_limited", "occurred_at": now}
             payload.update(budget(store, cfg.policy))
-            _emit(
+            _emit_queue(
                 payload,
                 as_json,
                 [
                     f"rate limit recorded at {now}",
                     f"backoff until: {payload['backoff_until']}",
                 ],
+                transaction=store,
             )
             return 0
 
@@ -810,12 +924,12 @@ def cmd_queue(args: argparse.Namespace) -> int:
             removed, missing = [], []
             for target in _queue_targets(args, store):
                 key, _ = resolve_target(store, target)
-                row = store.queue_find(key) if key else None
+                row = store.queue_by_id(key) if key else None
                 # A formerly unknown handle can now have an ID. Cancellation
                 # by that handle must still reach a held, unresolved approval.
                 _, handle = identifier(target)
                 if handle and (row is None or row["status"] != "pending"):
-                    row = store.queue_find("handle:" + handle)
+                    row = store.queue_by_id("handle:" + handle)
                 if row is None or row["status"] != "pending":
                     missing.append(target)
                     continue
@@ -823,22 +937,34 @@ def cmd_queue(args: argparse.Namespace) -> int:
                     missing.append(target)
                     continue
                 removed.append(public_row({**row, "status": "removed", "updated_at": now}))
-            store.commit()
             payload = {
                 "removed": removed,
                 "count": len(removed),
                 "not_pending": missing,
                 "status": budget(store, cfg.policy),
             }
-            _emit(
+            _emit_queue(
                 payload,
                 as_json,
                 [f"removed: {_label(r)}" for r in removed] + [f"not pending: {m}" for m in missing],
+                transaction=store,
             )
             return 0 if not missing else 1
 
     print(f"unknown queue command: {action}", file=sys.stderr)
     return 2
+
+
+def _check_review_run(store: Store, run_id: str) -> None:
+    if store.get_meta("scores_stale") == "1" and run_id == store.latest_run_id():
+        raise ValueError("Scores are out of date. Run 'followscore score' first.")
+    metadata = store.run_metadata(run_id)
+    if not metadata or "schema_version" not in metadata:
+        if not store.has_run(run_id):
+            raise ValueError(f"Unknown score run: {run_id}")
+        raise ValueError("Legacy scores require a fresh score before review.")
+    if metadata.get("mock"):
+        raise ValueError("Mock scores are for reports only. Run 'followscore score' first.")
 
 
 def cmd_next_batch(args: argparse.Namespace) -> int:
@@ -850,8 +976,7 @@ def cmd_next_batch(args: argparse.Namespace) -> int:
         if not run_id:
             print("No scored run found. Run 'followscore score' first.", file=sys.stderr)
             return 2
-        if store.get_meta("scores_stale") == "1" and run_id == store.latest_run_id():
-            raise ValueError("Scores are out of date. Run 'followscore score' first.")
+        _check_review_run(store, run_id)
         reviewed = set() if args.include_reviewed else store.reviewed_ids(run_id)
         scores = [row for row in store.scores(run_id) if row["user_id"] not in reviewed]
 
@@ -1161,7 +1286,7 @@ def build_parser() -> argparse.ArgumentParser:
     qn.add_argument("--limit", type=int, help="maximum accounts to return")
     qn.add_argument("--json", action="store_true", help="structured JSON output")
     qd = qsub.add_parser("done", help="mark confirmed unfollows done and log the log event")
-    qd.add_argument("targets", nargs="+", help="handles or user ids")
+    qd.add_argument("targets", nargs="+", help="numeric user IDs returned by queue next")
     qd.add_argument(
         "--no-decide", action="store_true", help="do not record a cut decision for these accounts"
     )

@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from followscore.config import load_config
+from followscore.config import PACKAGED_CONFIG_DIR, load_config
 from followscore.features import (
     AccountFeatures,
     affinity_tier,
@@ -32,7 +32,7 @@ from followscore.policy import (
 )
 from followscore.store import Store
 
-CFG = load_config()
+CFG = load_config(PACKAGED_CONFIG_DIR)
 
 
 def _load_all(store: Store, raw: Path) -> None:

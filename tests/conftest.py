@@ -10,6 +10,13 @@ import pytest
 
 from followscore.store import Store
 
+
+@pytest.fixture(autouse=True)
+def isolate_private_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("FOLLOWSCORE_DATA_DIR", str(tmp_path / "test-data"))
+    monkeypatch.delenv("FOLLOWSCORE_CONFIG_DIR", raising=False)
+
+
 SELF_ID = "900000"
 
 

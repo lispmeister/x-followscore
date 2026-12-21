@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from followscore.config import load_config
+from followscore.config import PACKAGED_CONFIG_DIR, load_config
 from followscore.features import (
     build_features,
     model_feature_names,
@@ -22,7 +22,7 @@ from followscore.model import LogisticModel
 from followscore.policy import ASK, LIKELY_CUT, LIKELY_KEEP, PROTECT, classify
 from followscore.store import Store
 
-CFG = load_config()
+CFG = load_config(PACKAGED_CONFIG_DIR)
 
 NOISE = [
     "Dinner was great, thanks everyone!",

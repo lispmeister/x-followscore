@@ -9,13 +9,14 @@ right now and when the next slot opens.
 from __future__ import annotations
 
 import csv
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .identity import handle_token, identifier
-from .ingest import parse_time
-from .store import Store, utcnow
+from .config import DEFAULT_POLICY
+from .identity import handle_token, identifier, valid_user_id
+from .store import Store, parse_event_time, utcnow
 
 WINDOW_15M = timedelta(minutes=15)
 WINDOW_60M = timedelta(minutes=60)
@@ -24,14 +25,27 @@ UNRESOLVED_PREFIX = "handle:"
 
 def execution_policy(policy: dict[str, Any]) -> dict[str, Any]:
     """Return the execution limits with safe numeric types."""
-    ex = dict(policy.get("execution") or {})
-    return {
-        "max_per_15m": int(ex.get("max_per_15m", 38)),
-        "max_per_hour": int(ex.get("max_per_hour", 100)),
-        "rate_limit_backoff_minutes": int(ex.get("rate_limit_backoff_minutes", 180)),
-        "min_delay_seconds": float(ex.get("min_delay_seconds", 4)),
-        "max_delay_seconds": float(ex.get("max_delay_seconds", 12)),
-    }
+    ex = policy.get("execution", {})
+    if not isinstance(ex, dict):
+        raise ValueError("execution must be a mapping")
+    limits = {}
+    for name, default in DEFAULT_POLICY["execution"].items():
+        value = ex.get(name, default)
+        try:
+            number = float(value)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"Invalid execution limit {name}") from exc
+        if isinstance(value, bool) or not math.isfinite(number) or number < 0:
+            raise ValueError(f"Invalid execution limit {name}")
+        if name.endswith("_seconds"):
+            limits[name] = number
+        elif number.is_integer():
+            limits[name] = int(number)
+        else:
+            raise ValueError(f"Expected whole number for {name}")
+    if limits["min_delay_seconds"] > limits["max_delay_seconds"]:
+        raise ValueError("Execution delay range is reversed")
+    return limits
 
 
 def _now(now: datetime | None) -> datetime:
@@ -50,6 +64,8 @@ def resolve_target(store: Store, value: str) -> tuple[str | None, str | None]:
         return uid, ((acct or {}).get("username") or "").lower() or None
     assert handle is not None
     acct = store.account_by_username(handle)
+    if acct and not valid_user_id(acct["user_id"]):
+        raise ValueError("Invalid user ID for queue target")
     return (acct["user_id"] if acct else UNRESOLVED_PREFIX + handle), handle
 
 
@@ -106,13 +122,21 @@ def _window_slots(
 
 
 def budget(store: Store, policy: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
-    """Compute the rolling-window unfollow budget at ``now``."""
+    """Read events, leases and totals from one snapshot without committing caller writes."""
+    if store.conn.in_transaction:
+        return _budget(store, policy, now)
+    with store.conn:
+        store.conn.execute("BEGIN")
+        return _budget(store, policy, now)
+
+
+def _budget(store: Store, policy: dict[str, Any], now: datetime | None) -> dict[str, Any]:
     ex = execution_policy(policy)
     now = _now(now)
     done_times = [
         t
         for e in store.budget_events("unfollowed", iso(now - WINDOW_60M))
-        if (t := parse_time(e["occurred_at"])) is not None
+        if (t := parse_event_time(e["occurred_at"])) is not None
     ]
     leases = [datetime.fromisoformat(t) for t in store.active_reservations(iso(now)).values()]
     used_15, free_15 = _window_slots(done_times, now, WINDOW_15M, ex["max_per_15m"], leases)
@@ -121,15 +145,19 @@ def budget(store: Store, policy: dict[str, Any], now: datetime | None = None) ->
     rem_60 = max(0, ex["max_per_hour"] - used_60 - len(leases))
 
     backoff_until: datetime | None = None
-    rl_events = [
-        (t, e)
-        for e in store.budget_events("rate_limited")
-        if (t := parse_time(e["occurred_at"])) is not None
-    ]
+    latest = None
+    for event in store.budget_events("rate_limited"):
+        stamp = parse_event_time(event["occurred_at"])
+        if stamp is None:
+            continue
+        if latest is None or stamp > latest[0]:
+            latest = (stamp, event["detail"])
+        if event["stamp"] is not None:
+            break
     last_rl: dict[str, Any] | None = None
-    if rl_events:
-        t, e = max(rl_events, key=lambda x: x[0])
-        last_rl = {"occurred_at": iso(t), "detail": e.get("detail")}
+    if latest:
+        t, detail = latest
+        last_rl = {"occurred_at": iso(t), "detail": detail}
         until = t + timedelta(minutes=ex["rate_limit_backoff_minutes"])
         if until > now:
             backoff_until = until
@@ -189,7 +217,7 @@ def reserve_next(
         current = store.current_following_ids() if store.latest_snapshot() else None
         for item in store.queue_list():
             uid = item["user_id"]
-            if uid in reserved or uid.startswith(UNRESOLVED_PREFIX):
+            if uid in reserved or not valid_user_id(uid):
                 continue
             handle = item["handle"]
             if current is not None and uid not in current:
@@ -235,14 +263,20 @@ def mark_done(
     uid = str(row["user_id"])
     if not store.conn.in_transaction:
         store.conn.execute("BEGIN IMMEDIATE")
-    current = store.queue_find(uid)
+    current = store.queue_by_id(uid)
     if not current or current["status"] != "pending":
         return None
     # Confirm a late action only if its batch has never been replaced. Legacy
     # callers without an ID can still complete the first reservation.
     supplied = reservation_id if reservation_id is not None else row.get("reservation_id")
     expected = store.reservation_id(uid)
-    if supplied != expected and (supplied is not None or current["reservation_count"] > 1):
+    if supplied is not None:
+        valid = supplied == expected
+    else:
+        valid = current["reservation_count"] == 0 or (
+            current["reservation_count"] == 1 and expected is not None
+        )
+    if not valid:
         raise ValueError(f"Stale or missing reservation ID for {uid}. Check queue list.")
     real_uid = None if uid.startswith(UNRESOLVED_PREFIX) else uid
     if not store.queue_set_status(uid, "done", note=note, now=now):

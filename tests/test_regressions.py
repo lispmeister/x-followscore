@@ -517,6 +517,7 @@ def test_dm_fallback_is_stable_across_order_and_file_boundaries(tmp_path):
 
 def test_numeric_handle_in_decisions_and_judge_response(tmp_path):
     follow(tmp_path, account(A, B), account(B, OTHER))
+    seed_posts(tmp_path)
     call("decide", "--known", "@" + B)
     path = write(tmp_path / "labels.json", [{"handle": B, "suggested_bucket": "Ask"}])
     call("judge-import", path)
