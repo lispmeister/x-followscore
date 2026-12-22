@@ -38,6 +38,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .config import Config
+from .evidence import LABELS, MIN_REVIEW_POSTS, parse_event_time
+from .identity import valid_user_id
 from .ingest import deduplicated_save_counts, parse_time
 from .store import Store
 
@@ -152,6 +154,24 @@ def affinity_tier(
     return "A0"
 
 
+def timeline_summary(posts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Descriptive only. A like or bookmark alone is not a timeline sample."""
+    timeline = [p for p in posts if p.get("on_timeline") and p.get("text")]
+    n = len(timeline)
+    if n < MIN_REVIEW_POSTS:
+        return None
+    dates = [d for p in timeline if (d := parse_event_time(p.get("created_at")))]
+    span = (max(dates) - min(dates)).total_seconds() / 86400 if dates else 0
+    return {
+        "texts": n,
+        "repost_share": sum(bool(p.get("is_repost")) for p in timeline) / n,
+        "reply_share": sum(bool(p.get("is_reply")) for p in timeline) / n,
+        "link_share": sum(bool(re.search(r"https?://", p["text"], re.I)) for p in timeline) / n,
+        "over_280_share": sum(len(p["text"]) > 280 for p in timeline) / n,
+        "sample_posts_per_day": (n - 1) / span if span >= 1 and len(dates) == n else None,
+    }
+
+
 @dataclass
 class AccountFeatures:
     user_id: str
@@ -184,6 +204,10 @@ class AccountFeatures:
     decision: str | None = None
     never_touch: bool = False
     currently_followed: bool = True
+    timeline: dict[str, Any] | None = None
+    # Training metadata only. Never exposed to the predictor or scoring reports.
+    decided_at: datetime | None = None
+    prior_judge: dict[str, Any] | None = None
 
     @property
     def pillar_total(self) -> float:
@@ -235,6 +259,7 @@ class AccountFeatures:
             "protected": self.protected,
             "recent_posts": self.recent_posts,
             "feed_cost": round(self.feed_cost(), 4),
+            "timeline": self.timeline,
             "decision": self.decision,
             "never_touch": self.never_touch,
             "currently_followed": self.currently_followed,
@@ -244,7 +269,7 @@ class AccountFeatures:
 def feature_signature(cfg: Config) -> str:
     """Include feature semantics that can change without renaming columns."""
     spec = {
-        "extractor": 1,
+        "extractor": 2,
         "pillars": [(g.name, g.weight, g.patterns) for g in cfg.pillars],
         "off_topic": [(g.name, g.weight, g.patterns) for g in cfg.off_topic],
         "archetypes": [
@@ -363,6 +388,34 @@ def build_features(
         if e["occurred_at"] and (slot["last"] is None or e["occurred_at"] > slot["last"]):
             slot["last"] = e["occurred_at"]
 
+    return {
+        uid: _account_features(
+            cfg,
+            now,
+            uid,
+            store.historical_profile(uid),
+            posts_by_user.get(uid, []),
+            eng.get(uid, {"kinds": {}, "last": None}),
+            saves.get(uid, {"saves": 0, "last_saved_at": None}),
+            decisions.get(uid, {}),
+            uid in current,
+        )
+        for uid in sorted(ids)
+    }
+
+
+def _account_features(
+    cfg: Config,
+    now: datetime,
+    uid: str,
+    acct: dict[str, Any],
+    posts: list[dict[str, Any]],
+    e: dict[str, Any],
+    s: dict[str, Any],
+    dec: dict[str, Any],
+    following: bool,
+) -> AccountFeatures:
+    """Apply exactly the same extractor to current and frozen evidence."""
     half_life = float(cfg.policy_get("recency", "engagement_half_life_days"))
     dormant_after = float(cfg.policy_get("recency", "dormant_after_days"))
     high_volume = float(cfg.policy_get("feed_cost", "high_volume_posts_per_day"))
@@ -370,143 +423,200 @@ def build_features(
     post_weight = float(cfg.policy_get("signals", "post_weight", default=1.0))
     bio_weight = float(cfg.policy_get("signals", "bio_weight", default=0.25))
 
-    out: dict[str, AccountFeatures] = {}
-    for uid in sorted(ids):
-        acct = store.historical_profile(uid)
-        bio_text = profile_text(acct)
-        posts = posts_by_user.get(uid, [])
-        post_texts = [p["text"] for p in posts if p.get("text")]
-        # Per-post averaging: scoring all posts joined together lets distinct keyword
-        # hits accumulate with the number of cached posts, so fetching more posts
-        # inflated topic signals. The mean per-post score depends on what the posts
-        # say, not on how many were cached.
+    bio_text = profile_text(acct)
+    post_texts = [p["text"] for p in posts if p.get("text")]
+    # Per-post averaging: scoring all posts joined together lets distinct keyword
+    # hits accumulate with the number of cached posts, so fetching more posts
+    # inflated topic signals. The mean per-post score depends on what the posts
+    # say, not on how many were cached.
 
-        bio_pillars = topic_scores(bio_text, cfg)
-        post_pillars = mean_post_scores(post_texts, cfg, topic_scores)
-        pillars = {
-            g.name: min(
-                g.weight, post_weight * post_pillars[g.name] + bio_weight * bio_pillars[g.name]
-            )
-            for g in cfg.pillars
-        }
+    bio_pillars = topic_scores(bio_text, cfg)
+    post_pillars = mean_post_scores(post_texts, cfg, topic_scores)
+    pillars = {
+        g.name: min(g.weight, post_weight * post_pillars[g.name] + bio_weight * bio_pillars[g.name])
+        for g in cfg.pillars
+    }
 
-        bio_off = off_topic_scores(bio_text, cfg)
-        post_off = mean_post_scores(post_texts, cfg, off_topic_scores)
-        off_topic = {
-            g.name: min(g.weight, post_weight * post_off[g.name] + bio_weight * bio_off[g.name])
-            for g in cfg.off_topic
-        }
+    bio_off = off_topic_scores(bio_text, cfg)
+    post_off = mean_post_scores(post_texts, cfg, off_topic_scores)
+    off_topic = {
+        g.name: min(g.weight, post_weight * post_off[g.name] + bio_weight * bio_off[g.name])
+        for g in cfg.off_topic
+    }
 
-        post_topic_hits = sum(1 for v in post_pillars.values() if v > 0)
-        bio_topic_hits = sum(1 for v in bio_pillars.values() if v > 0)
-        post_topic_rate = (
-            sum(1 for t in post_texts if any(v > 0 for v in topic_scores(t, cfg).values()))
-            / len(post_texts)
-            if post_texts
-            else 0.0
-        )
-        cached_post_count = len(post_texts)
-        repost_ratio = (
-            round(sum(1 for p in posts if p.get("is_repost")) / len(posts), 4) if posts else None
-        )
-        reply_ratio = (
-            round(sum(1 for p in posts if p.get("is_reply")) / len(posts), 4) if posts else None
-        )
-        repost_heavy = bool(
-            len(posts) >= 3
-            and repost_ratio is not None
-            and reply_ratio is not None
-            and (repost_ratio + reply_ratio) >= repost_heavy_thr
-        )
-        recent_posts = [_clean_snippet(t) for t in post_texts[:5]]
+    post_topic_hits = sum(1 for v in post_pillars.values() if v > 0)
+    bio_topic_hits = sum(1 for v in bio_pillars.values() if v > 0)
+    post_topic_rate = (
+        sum(1 for t in post_texts if any(v > 0 for v in topic_scores(t, cfg).values()))
+        / len(post_texts)
+        if post_texts
+        else 0.0
+    )
+    cached_post_count = len(post_texts)
+    repost_ratio = (
+        round(sum(1 for p in posts if p.get("is_repost")) / len(posts), 4) if posts else None
+    )
+    reply_ratio = (
+        round(sum(1 for p in posts if p.get("is_reply")) / len(posts), 4) if posts else None
+    )
+    repost_heavy = bool(
+        len(posts) >= 3
+        and repost_ratio is not None
+        and reply_ratio is not None
+        and (repost_ratio + reply_ratio) >= repost_heavy_thr
+    )
+    recent_posts = [_clean_snippet(t) for t in post_texts[:5]]
 
-        last_post = parse_time(acct.get("last_post_at"))
-        if posts and posts[0].get("created_at"):
-            newest_cached = parse_time(posts[0]["created_at"])
-            if newest_cached and (last_post is None or newest_cached > last_post):
-                last_post = newest_cached
-        days_since = _days_between(now, last_post)
-        created = parse_time(acct.get("created_at"))
-        age_days = _days_between(now, created)
-        ppd = None
-        if acct.get("post_count") is not None and age_days and age_days > 0:
-            ppd = float(acct["post_count"]) / age_days
-        dormant = days_since is not None and days_since > dormant_after
-        e = eng.get(uid, {"kinds": {}, "last": None})
-        s = saves.get(uid, {"saves": 0, "last_saved_at": None})
-        dec = decisions.get(uid, {})
-        f = AccountFeatures(
-            user_id=uid,
-            username=acct.get("username") or "",
-            name=acct.get("name") or "",
-            description=acct.get("description") or "",
-            followers=int(acct.get("followers_count") or 0),
-            pillars=pillars,
-            off_topic=off_topic,
-            readwise_saves=int(s["saves"]),
-            engagement_kinds=dict(e["kinds"]),
-            engagement_recency=decay(_days_between(now, parse_time(e["last"])), half_life)
-            if e["last"]
-            else 0.0,
-            save_recency=decay(_days_between(now, parse_time(s["last_saved_at"])), half_life)
-            if s["last_saved_at"]
-            else 0.0,
-            days_since_last_post=round(days_since, 1) if days_since is not None else None,
-            dormant=dormant,
-            posts_per_day=round(ppd, 3) if ppd is not None else None,
-            high_volume=ppd is not None and ppd >= high_volume,
-            cached_post_count=cached_post_count,
-            post_topic_hits=post_topic_hits,
-            bio_topic_hits=bio_topic_hits,
-            repost_ratio=repost_ratio,
-            reply_ratio=reply_ratio,
-            repost_heavy=repost_heavy,
-            post_topic_rate=post_topic_rate,
-            recent_posts=recent_posts,
-            protected=bool(acct.get("protected")),
-            decision=dec.get("decision"),
-            never_touch=bool(dec.get("never_touch")),
-            known_identity=bool(dec.get("known_identity")),
-            currently_followed=uid in current,
-        )
-        f.archetype = classify_archetype(acct, cfg, dormant)
-        # Label-leak guard: never pass logged_keep / dec["kept_ever"] into affinity_tier.
-        f.affinity = affinity_tier(f.readwise_saves, set(e["kinds"]), cfg)
-        out[uid] = f
-    return out
+    last_post = parse_time(acct.get("last_post_at"))
+    if posts and posts[0].get("created_at"):
+        newest_cached = parse_time(posts[0]["created_at"])
+        if newest_cached and (last_post is None or newest_cached > last_post):
+            last_post = newest_cached
+    days_since = _days_between(now, last_post)
+    created = parse_time(acct.get("created_at"))
+    age_days = _days_between(now, created)
+    ppd = None
+    if acct.get("post_count") is not None and age_days and age_days > 0:
+        ppd = float(acct["post_count"]) / age_days
+    dormant = days_since is not None and days_since > dormant_after
+    f = AccountFeatures(
+        user_id=uid,
+        username=acct.get("username") or "",
+        name=acct.get("name") or "",
+        description=acct.get("description") or "",
+        followers=int(acct.get("followers_count") or 0),
+        pillars=pillars,
+        off_topic=off_topic,
+        readwise_saves=int(s["saves"]),
+        engagement_kinds=dict(e["kinds"]),
+        engagement_recency=decay(_days_between(now, parse_time(e["last"])), half_life)
+        if e["last"]
+        else 0.0,
+        save_recency=decay(_days_between(now, parse_time(s["last_saved_at"])), half_life)
+        if s["last_saved_at"]
+        else 0.0,
+        days_since_last_post=round(days_since, 1) if days_since is not None else None,
+        dormant=dormant,
+        posts_per_day=round(ppd, 3) if ppd is not None else None,
+        high_volume=ppd is not None and ppd >= high_volume,
+        cached_post_count=cached_post_count,
+        post_topic_hits=post_topic_hits,
+        bio_topic_hits=bio_topic_hits,
+        repost_ratio=repost_ratio,
+        reply_ratio=reply_ratio,
+        repost_heavy=repost_heavy,
+        post_topic_rate=post_topic_rate,
+        recent_posts=recent_posts,
+        protected=bool(acct.get("protected")),
+        decision=dec.get("decision"),
+        never_touch=bool(dec.get("never_touch")),
+        known_identity=bool(dec.get("known_identity")),
+        currently_followed=following,
+        timeline=timeline_summary(posts),
+    )
+    f.archetype = classify_archetype(acct, cfg, dormant)
+    # Label-leak guard: never pass logged_keep / dec["kept_ever"] into affinity_tier.
+    f.affinity = affinity_tier(f.readwise_saves, set(e["kinds"]), cfg)
+    return f
 
 
 def training_rows(
-    store: Store, cfg: Config, now: datetime | None = None
-) -> tuple[list[AccountFeatures], list[int], list[float], dict[str, int]]:
-    """Labelled rows from decision history, including unfollowed accounts.
+    store: Store, cfg: Config, now: datetime | None = None, *, observed_only: bool = False
+) -> tuple[list[AccountFeatures], list[int], list[float], dict[str, Any]]:
+    """One current, explicit label per numeric account with sufficient frozen evidence.
 
-    Negative rows keep the bio recorded in earlier snapshots (never blank).
-    kept -> 1; cut and approved_cut -> 0.
+    Choose the latest correction before checking eligibility. Never fall back
+    to a superseded keep/cut or substitute a current profile for a missing one.
     """
     now = now or datetime.now(UTC)
-    decisions = latest_decisions(store)
-    labelled = {
-        uid: d for uid, d in decisions.items() if d["decision"] in {"keep", "cut", "approved_cut"}
-    }
-    feats = build_features(store, cfg, account_ids=set(labelled), now=now)
     half_life = float(cfg.policy_get("recency", "decision_half_life_days"))
-    rows: list[AccountFeatures] = []
-    labels: list[int] = []
-    weights: list[float] = []
-    info = {"positives": 0, "negatives": 0, "negatives_missing_bio": 0, "missing_profile": 0}
-    for uid, d in labelled.items():
-        f = feats[uid]
-        if store.get_account(uid) is None:
+    rows = []
+    labels = []
+    weights = []
+    info = {
+        "positives": 0,
+        "negatives": 0,
+        "negatives_missing_bio": 0,
+        "decision_rows": 0,
+        "non_labels": 0,
+        "superseded": 0,
+        "invalid_id": 0,
+        "unresolved": 0,
+        "missing_profile": 0,
+        "missing_evidence": 0,
+        "insufficient_posts": 0,
+        "undated": 0,
+        "future": 0,
+        "observed": 0,
+        "reconstructed": 0,
+        "excluded_reconstructed": 0,
+    }
+    latest = {}
+    for d in store.decisions():
+        info["decision_rows"] += 1
+        if d["decision"] not in LABELS:
+            info["non_labels"] += 1
+            continue
+        uid = d["user_id"]
+        if not valid_user_id(uid):
+            info["invalid_id" if uid else "unresolved"] += 1
+            continue
+        when = parse_event_time(d["decided_at"])
+        if not when:
+            info["undated"] += 1
+            continue
+        if when > now:
+            info["future"] += 1
+            continue
+        if uid in latest:
+            info["superseded"] += 1
+        candidate = (when, d["decision_id"], d["decision"])
+        if uid not in latest or candidate > latest[uid]:
+            latest[uid] = candidate
+
+    for uid in sorted(latest):
+        when, decision_id, decision = latest[uid]
+        evidence = store.conn.execute(
+            "SELECT origin, evidence_json FROM decision_evidence WHERE decision_id=? AND user_id=?",
+            (decision_id, uid),
+        ).fetchone()
+        if evidence is None:
+            info["missing_evidence"] += 1
+            continue
+        origin, raw = evidence
+        if observed_only and origin != "observed":
+            info["excluded_reconstructed"] += 1
+            continue
+        snapshot = json.loads(raw)
+        if snapshot["profile"].get("user_id") != uid:
             info["missing_profile"] += 1
-        y = 1 if d["decision"] == "keep" else 0
+            continue
+        if sum(bool(p.get("text")) for p in snapshot["posts"]) < MIN_REVIEW_POSTS:
+            info["insufficient_posts"] += 1
+            continue
+        f = _account_features(
+            cfg,
+            when,
+            uid,
+            snapshot["profile"],
+            snapshot["posts"],
+            snapshot["engagement"],
+            snapshot["saves"],
+            {"known_identity": snapshot["known_identity"], "decision": decision},
+            False,
+        )
+        f.decided_at = when
+        f.prior_judge = snapshot.get("judge")
         rows.append(f)
-        labels.append(y)
-        weights.append(max(decay(_days_between(now, parse_time(d["decided_at"])), half_life), 0.05))
-        if y:
+        labels.append(int(decision == "keep"))
+        weights.append(max(decay(_days_between(now, when), half_life), 0.05))
+        info[origin] += 1
+        if decision == "keep":
             info["positives"] += 1
         else:
             info["negatives"] += 1
             if not f.description.strip():
                 info["negatives_missing_bio"] += 1
+    info["eligible"] = len(rows)
+    info["excluded"] = info["decision_rows"] - info["non_labels"] - info["superseded"] - len(rows)
     return rows, labels, weights, info

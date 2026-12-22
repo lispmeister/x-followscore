@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_POLICY
+from .evidence import parse_event_time
 from .identity import handle_token, identifier, valid_user_id
-from .store import Store, parse_event_time, utcnow
+from .store import Store, utcnow
 
 WINDOW_15M = timedelta(minutes=15)
 WINDOW_60M = timedelta(minutes=60)
@@ -292,6 +293,7 @@ def mark_done(
             user_id=real_uid,
             username=row.get("handle"),
             decided_at=now,
+            observed=True,
             wave=now[:10],
             note=note or "unfollowed via followscore queue",
         )

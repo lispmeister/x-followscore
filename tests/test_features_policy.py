@@ -241,6 +241,9 @@ def test_kept_decision_trains_model_and_few_shots_without_forcing_protect(
     from followscore.judge import select_few_shots
 
     ingest_following(store, raw_dir / "following_current.jsonl", taken_at="2026-12-10T00:00:00Z")
+    for uid in ("106", "109"):
+        for i in range(3):
+            store.upsert_account_post(uid + str(i), uid, text=f"note {i}", created_at="2026-12-09")
     store.add_decision(
         "keep", user_id="106", username="frank_cryptic", decided_at="2026-12-11T00:00:00Z"
     )

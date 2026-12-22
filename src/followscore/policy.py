@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import Config
+from .evidence import MIN_REVIEW_POSTS
 from .features import AccountFeatures, strong_kinds_from_config
 from .ingest import parse_time
 from .judge import valid_confidence
@@ -45,7 +46,6 @@ LIKELY_KEEP = "Likely keep"
 ASK = "Ask"
 LIKELY_CUT = "Likely cut"
 BUCKET_ORDER = [PROTECT, LIKELY_KEEP, ASK, LIKELY_CUT]
-MIN_REVIEW_POSTS = 3
 
 BUILDER_ARCHETYPES = {"builder_researcher", "founder_operator", "domain_analyst"}
 NOISE_ARCHETYPES = {"company_brand", "media_aggregator"}

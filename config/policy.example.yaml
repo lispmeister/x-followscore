@@ -27,7 +27,9 @@ feed_cost:
   high_volume_posts_per_day: 20
   repost_heavy_ratio: 0.7   # share of the account's posts that are reposts/replies
 
-# Learned model.
+# Eligible labels need a numeric ID, a dated profile and three post texts.
+# Activation also requires nonconstant calibration and a better stratified
+# Brier score than the training-fold keep rate baseline.
 model:
   l2: 1.0
   folds: 5

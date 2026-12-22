@@ -294,14 +294,22 @@ def test_failure_mid_snapshot_leaves_profile_intact(tmp_path):
         assert not s.get_account(A)["protected"]
 
 
-def seed_train(root, n=2):
-    # All rows have identical features. Keep decisions are old and cut decisions are recent.
+def seed_train(root, n=2, *, signal=False):
+    # Keep decisions are old and cut decisions are recent. Activation cases
+    # also need a genuine signal to beat the constant prevalence baseline.
     rows = [account(str(820000 + n * 100 + i), f"test{n}person{i:03}") for i in range(2 * n)]
-    follow(root, *rows)
+    follow(root, *rows, date="2014-08-03")
     now = datetime.now(UTC)
     with db(root) as s:
         for i, row in enumerate(rows):
             day = now - timedelta(days=3650 if i < n else 0)
+            for j in range(3):
+                s.upsert_account_post(
+                    row["id"] + str(j),
+                    row["id"],
+                    text="Linux" if signal and i < n else f"fixture {j}",
+                    created_at=day.isoformat(),
+                )
             s.add_decision(
                 "keep" if i < n else "cut", user_id=row["id"], decided_at=day.isoformat()
             )
@@ -325,6 +333,8 @@ def test_cv_fits_the_same_recency_weights_as_train(tmp_path):
         x, np.array(labels), model_feature_names(cfg), sample_weight=np.array(weights)
     )
     assert actual["oof_brier"] == pytest.approx(expected["oof_brier"], abs=1e-6)
+    assert actual["raw_brier"] == pytest.approx(expected["raw_brier"], abs=1e-6)
+    assert actual["raw_brier"] > 0.4  # unweighted predictions would give exactly 0.25
 
 
 def test_same_run_id_cannot_keep_dropped_accounts(tmp_path):
@@ -573,9 +583,9 @@ def test_ambiguous_handle_is_held_even_if_an_id_is_approved(tmp_path):
 
 
 def test_model_requires_enough_training_evidence_even_after_new_labels(tmp_path):
-    seed_train(tmp_path, n=2)
+    seed_train(tmp_path, n=2, signal=True)
     call("train")
-    seed_train(tmp_path, n=10)
+    seed_train(tmp_path, n=10, signal=True)
     assert call("doctor", "--json")["ready_to_train"]
     assert call("score")["cold_start"]
     call("train")
@@ -588,7 +598,7 @@ def test_model_requires_enough_training_evidence_even_after_new_labels(tmp_path)
 
 
 def test_report_keeps_training_metrics_and_mode_after_other_runs(tmp_path):
-    seed_train(tmp_path, n=10)
+    seed_train(tmp_path, n=10, signal=True)
     brier = call("train")["metrics"]["oof_brier"]
     trained = call("score")["run_id"]
     call("score", "--no-model")

@@ -108,12 +108,12 @@ def test_fetching_noise_posts_does_not_inflate_low_scoring_account(
         taken_at="2026-12-01T00:00:00Z",
     )
     for i, u in enumerate(kept):
-        store.add_decision("keep", user_id=u["id"], decided_at="2026-12-02T00:00:00Z")
         # kept accounts: topic posts plus extra posts captured from likes
         _add_posts(store, u["id"], TOPIC + NOISE[:3] + NOISE[: 2 + i % 3], "k", "like")
+        store.add_decision("keep", user_id=u["id"], decided_at="2026-12-12T00:00:00Z")
     for i, u in enumerate(cut):
-        store.add_decision("cut", user_id=u["id"], decided_at="2026-12-02T00:00:00Z")
-        _add_posts(store, u["id"], NOISE[: 2 + i % 2], "c", "following")
+        _add_posts(store, u["id"], NOISE[: 3 + i % 2], "c", "following")
+        store.add_decision("cut", user_id=u["id"], decided_at="2026-12-12T00:00:00Z")
     _add_posts(store, target["id"], NOISE[:3], "t", "following")
     store.commit()
 

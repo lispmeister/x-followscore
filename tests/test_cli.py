@@ -5,7 +5,7 @@ from pathlib import Path
 from followscore.cli import main
 
 
-def test_cli_end_to_end(raw_dir: Path, tmp_path: Path, capsys) -> None:
+def test_cli_end_to_end(raw_dir: Path, tmp_path: Path, capsys, dated_posts) -> None:
     data = tmp_path / "private"
     base = ["--data-dir", str(data)]
     assert main([*base, "init"]) == 0
@@ -46,6 +46,8 @@ def test_cli_end_to_end(raw_dir: Path, tmp_path: Path, capsys) -> None:
                 str(raw_dir / "reader_docs.json"),
                 "--readwise-dm-saves",
                 str(raw_dir / "dm_saves.json"),
+                "--account-posts",
+                str(dated_posts),
                 "--decisions",
                 str(raw_dir / "decisions.csv"),
             ]

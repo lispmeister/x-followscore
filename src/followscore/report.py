@@ -118,11 +118,31 @@ def render_markdown(
         lines.append(f"| {b} | {counts.get(b, 0)} |")
     if metrics and not cold_start:
         lines += ["", "## Model (cross-validated)", ""]
-        for k in ("n", "positives", "negatives", "folds", "oof_auc", "oof_brier"):
+        for k in (
+            "n",
+            "positives",
+            "negatives",
+            "folds",
+            "oof_auc",
+            "oof_brier",
+            "raw_brier",
+            "baseline_brier",
+        ):
+            if k not in metrics:
+                continue
             v = metrics.get(k)
             if isinstance(v, float):
                 v = f"{v:.3f}"
             lines.append(f"- {k}: {v}")
+        if historical := metrics.get("chronological"):
+            if historical["tested"]:
+                lines.append(
+                    f"- Chronological validation covered {historical['tested']} decisions. "
+                    f"Brier score {historical['oof_brier']:.3f}, "
+                    f"baseline {historical['baseline_brier']:.3f}."
+                )
+            else:
+                lines.append("- Chronological validation needs more dated decision history.")
 
     def table(title: str, rows: list[dict[str, Any]]) -> None:
         lines.extend(["", f"## {title} ({len(rows)})", ""])

@@ -1,10 +1,8 @@
 """Recency-weighted, L2-regularized logistic regression with standardized features.
 
-The previous generation fitted unstandardized features under heavy L2, which
-collapsed predicted keep probabilities into a narrow band. Here every feature is
-z-scored with statistics fitted on the training fold only, class weights balance
-the keep minority, and evaluation uses stratified k-fold cross-validation with
-AUC and Brier score. Implemented with numpy only.
+Each fold fits its own scaler, balanced regression and held-out sigmoid.
+Stratified and rolling-origin evaluation compare the calibrated predictor
+to the uncalibrated model and the training fold's keep rate.
 """
 
 from __future__ import annotations
@@ -12,11 +10,40 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
+
+VARIANTS = ("full", "content", "nonnegative", "no_topics")
+PERSONAL = {
+    "affinity_a1",
+    "affinity_a2",
+    "known_identity",
+    "log_readwise_saves",
+    "engagement_recency",
+    "save_recency",
+    "strong_engagement",
+    "weak_engagement",
+}
+
+
+def _constrained_fit(x, y, w, reg, bounded):
+    """Projected accelerated gradient with a global logistic Hessian bound."""
+    lipschitz = np.linalg.eigvalsh((x.T * w) @ x)[-1] / 4 + reg.max()
+    theta = np.zeros(x.shape[1])
+    z = theta.copy()
+    for i in range(1, 1001):
+        grad = x.T @ (w * (_sigmoid(x @ z) - y)) + reg * z
+        nxt = z - grad / lipschitz
+        nxt[bounded] = np.maximum(0, nxt[bounded])
+        if np.max(np.abs(nxt - theta)) < 1e-9:
+            return nxt
+        z = nxt + (i - 1) / (i + 2) * (nxt - theta)
+        theta = nxt
+    return theta
 
 
 class StandardScaler:
@@ -74,12 +101,32 @@ class LogisticModel:
     training_counts: tuple[int, int] | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
     feature_signature: str | None = None
+    variant: str = "full"
+    observed_only: bool = False
+    calibration: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.l2) or self.l2 < 0:
             raise ValueError("L2 regularization must be finite and nonnegative")
+        if self.variant not in VARIANTS or type(self.observed_only) is not bool:
+            raise ValueError("Invalid training variant or evidence selection")
 
     def validate(self) -> None:
+        self.__post_init__()
+        if not isinstance(self.metrics, dict):
+            raise ValueError("Invalid training metrics")
+        if self.calibration is not None:
+            c = self.calibration
+            if (
+                not isinstance(c, dict)
+                or c.get("method") not in {"sigmoid", "prevalence"}
+                or any(
+                    type(c.get(k)) not in (int, float) or not math.isfinite(c[k])
+                    for k in ("slope", "offset")
+                )
+                or c["slope"] < 0
+            ):
+                raise ValueError("Invalid probability calibration")
         for name, vector in (
             ("coef", self.coef_),
             ("mean", self.scaler.mean_),
@@ -93,6 +140,10 @@ class LogisticModel:
                 raise ValueError(f"Invalid model {name}")
         if not math.isfinite(self.intercept_) or np.any(self.scaler.scale_ <= 0):
             raise ValueError("Invalid model intercept or scale")
+        if self.variant == "nonnegative" and any(
+            name.startswith("pillar:") and weight < 0 for name, weight in self.weights()
+        ):
+            raise ValueError("Negative coefficient on constrained pillar")
 
     def fit(
         self,
@@ -119,6 +170,22 @@ class LogisticModel:
             or not w.sum() > 0
         ):
             raise ValueError("Invalid training data or weights")
+        self.calibration = None
+        if self.variant in {"content", "no_topics"}:
+            # Keep the exported column layout stable. Excluded columns are
+            # constant zero at fit time, hence their coefficients are zero.
+            x = x.copy()
+            excluded = [
+                i
+                for i, name in enumerate(self.feature_names)
+                if (
+                    name in PERSONAL
+                    if self.variant == "content"
+                    else name.startswith(("pillar:", "off_topic:"))
+                    or name in {"post_topic_rate", "bio_topic_hits"}
+                )
+            ]
+            x[:, excluded] = 0.0
         if balance_classes:
             w = w * class_weights(y)
         w = w / w.mean()
@@ -127,6 +194,12 @@ class LogisticModel:
         theta = np.zeros(xd.shape[1])
         reg = np.full(xd.shape[1], float(self.l2))
         reg[0] = 0.0  # do not penalize the intercept
+        if self.variant == "nonnegative":
+            bounded = [
+                i + 1 for i, name in enumerate(self.feature_names) if name.startswith("pillar:")
+            ]
+            theta = _constrained_fit(xd, y, w, reg, bounded)
+            max_iter = 0
         for _ in range(max_iter):
             p = _sigmoid(xd @ theta)
             grad = xd.T @ (w * (p - y)) + reg * theta
@@ -142,11 +215,66 @@ class LogisticModel:
         self.validate()
         return self
 
-    def predict_proba(self, x: np.ndarray) -> np.ndarray:
+    def logits(self, x: np.ndarray) -> np.ndarray:
         if self.coef_ is None:
             raise RuntimeError("model is not fitted")
         xs = self.scaler.transform(np.atleast_2d(np.asarray(x, dtype=float)))
-        return _sigmoid(xs @ self.coef_ + self.intercept_)
+        return xs @ self.coef_ + self.intercept_
+
+    def predict_proba(self, x: np.ndarray) -> np.ndarray:
+        z = self.logits(x)
+        if self.calibration is not None:
+            z = self.calibration["slope"] * z + self.calibration["offset"]
+        return _sigmoid(z)
+
+    def fit_calibrated(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        sample_weight: np.ndarray | None = None,
+        *,
+        folds: int = 5,
+        seed: int = 7,
+    ) -> LogisticModel:
+        """Fit a monotone sigmoid to held-out logits at natural class prevalence."""
+        y = np.asarray(y, dtype=float)
+        x = np.asarray(x, dtype=float)
+        w = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float)
+        if folds < 2:
+            raise ValueError("Expected at least two calibration folds")
+        if len(np.unique(y)) != 2:
+            raise ValueError("Calibration requires both keep and cut labels")
+        self.fit(x, y, w)
+        count = int(min(y.sum(), len(y) - y.sum()))
+        k = min(folds, count)
+        # A tiny or uninformative sample supports only a constant prediction.
+        prior = float(y.mean())
+        self.calibration = {
+            "method": "prevalence",
+            "slope": 0.0,
+            "offset": math.log(prior / (1 - prior)),
+        }
+        if k >= 2 and np.any(np.abs(self.coef_) > 1e-10):
+            scores = np.empty(len(y))
+            for test in stratified_folds(y, k, seed):
+                train = np.ones(len(y), bool)
+                train[test] = False
+                inner = LogisticModel(self.feature_names, l2=self.l2, variant=self.variant)
+                inner.fit(x[train], y[train], w[train])
+                scores[test] = inner.logits(x[test])
+            if scores.std() > 1e-10:
+                # Do not class-balance the calibration fit. Convert back from
+                # standardized logit units before serializing the transform.
+                cal = LogisticModel(["logit"]).fit(scores[:, None], y, balance_classes=False)
+                slope = float(cal.coef_[0] / cal.scaler.scale_[0])
+                if slope > 0:
+                    self.calibration = {
+                        "method": "sigmoid",
+                        "slope": slope,
+                        "offset": float(cal.intercept_ - slope * cal.scaler.mean_[0]),
+                    }
+        self.validate()
+        return self
 
     def weights(self) -> list[tuple[str, float]]:
         if self.coef_ is None:
@@ -158,6 +286,9 @@ class LogisticModel:
         return {
             "feature_names": self.feature_names,
             "feature_signature": self.feature_signature,
+            "variant": self.variant,
+            "observed_only": self.observed_only,
+            "calibration": self.calibration,
             "training_counts": self.training_counts,
             "metrics": self.metrics,
             "l2": self.l2,
@@ -171,7 +302,13 @@ class LogisticModel:
     def from_dict(cls, d: dict[str, Any]) -> LogisticModel:
         if not isinstance(d, dict) or not isinstance(d.get("feature_names"), list):
             raise ValueError("Invalid model schema")
-        m = cls(feature_names=list(d["feature_names"]), l2=float(d.get("l2", 1.0)))
+        m = cls(
+            feature_names=list(d["feature_names"]),
+            l2=float(d.get("l2", 1.0)),
+            variant=d.get("variant", "full"),
+            observed_only=d.get("observed_only", False),
+            calibration=d.get("calibration"),
+        )
         m.feature_signature = d.get("feature_signature")
         counts = d.get("training_counts")
         if isinstance(counts, (list, tuple)) and len(counts) == 2:
@@ -262,6 +399,19 @@ def stratified_folds(y: np.ndarray, k: int, seed: int = 7) -> list[np.ndarray]:
     return [np.asarray(sorted(f), dtype=int) for f in folds]
 
 
+def chronological_folds(dates: list[datetime], k: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Expanding training windows with whole UTC days held out together."""
+    days = np.array([dt.astimezone(UTC).date().toordinal() for dt in dates])
+    unique = np.unique(days)
+    if len(unique) < 2:
+        return []
+    parts = np.array_split(unique, min(k + 1, len(unique)))
+    return [
+        (np.flatnonzero(days < test[0]), np.flatnonzero((days >= test[0]) & (days <= test[-1])))
+        for test in parts[1:]
+    ]
+
+
 def cross_validate(
     x: np.ndarray,
     y: np.ndarray,
@@ -271,34 +421,79 @@ def cross_validate(
     l2: float = 1.0,
     folds: int = 5,
     seed: int = 7,
+    variant: str = "full",
+    dates: list[datetime] | None = None,
+    half_life_days: float | None = None,
 ) -> dict[str, Any]:
-    """Out-of-fold predictions from stratified k-fold CV, with AUC and Brier."""
+    """Outer test labels never enter the scaler, calibration or baseline fit."""
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=int)
     w = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, dtype=float)
-    min_class = int(min((y == 0).sum(), (y == 1).sum()))
-    k = max(2, min(folds, min_class)) if min_class >= 2 else 0
+    if folds < 2:
+        raise ValueError("Expected at least two validation folds")
+    if dates is None:
+        k = min(folds, int((y == 0).sum()), int((y == 1).sum()))
+        splits = (
+            [(np.setdiff1d(np.arange(len(y)), test), test) for test in stratified_folds(y, k, seed)]
+            if k >= 2
+            else []
+        )
+    else:
+        if len(dates) != len(y) or any(t.tzinfo is None for t in dates):
+            raise ValueError("Chronological validation requires one dated decision per row")
+        splits = chronological_folds(dates, folds)
     oof = np.full(len(y), np.nan)
-    fold_aucs: list[float] = []
-    if k:
-        for test_idx in stratified_folds(y, k, seed):
-            train_mask = np.ones(len(y), dtype=bool)
-            train_mask[test_idx] = False
-            if len(np.unique(y[train_mask])) < 2:
-                continue
-            m = LogisticModel(feature_names, l2=l2).fit(x[train_mask], y[train_mask], w[train_mask])
-            oof[test_idx] = m.predict_proba(x[test_idx])
-            a = roc_auc(y[test_idx], oof[test_idx])
-            if a is not None:
-                fold_aucs.append(a)
+    raw = oof.copy()
+    baseline = oof.copy()
+    fold_aucs = []
+    windows = []
+    for train, test in splits:
+        if len(np.unique(y[train])) < 2:
+            continue
+        train_weights = w[train]
+        if dates is not None and half_life_days is not None:
+            cutoff = min(dates[i] for i in test)
+            days = np.array([(cutoff - dates[i]).total_seconds() / 86400 for i in train])
+            train_weights = np.maximum(0.05, 0.5 ** (days / max(half_life_days, 1e-6)))
+        model = LogisticModel(feature_names, l2=l2, variant=variant)
+        model.fit_calibrated(x[train], y[train], train_weights, folds=folds, seed=seed)
+        oof[test] = model.predict_proba(x[test])
+        raw[test] = _sigmoid(model.logits(x[test]))
+        baseline[test] = y[train].mean()
+        auc = roc_auc(y[test], oof[test])
+        if auc is not None:
+            fold_aucs.append(auc)
+        window = {
+            "train": len(train),
+            "test": len(test),
+            "keep_rate": float(y[train].mean()),
+            "calibration": model.calibration["method"],
+        }
+        if dates is not None:
+            window.update(
+                {
+                    "last_train": max(dates[i] for i in train).isoformat(),
+                    "first_test": min(dates[i] for i in test).isoformat(),
+                }
+            )
+        windows.append(window)
     valid = ~np.isnan(oof)
+
+    def brier(p):
+        return brier_score(y[valid], p[valid]) if valid.any() else None
+
     result: dict[str, Any] = {
         "n": int(len(y)),
+        "tested": int(valid.sum()),
         "positives": int((y == 1).sum()),
         "negatives": int((y == 0).sum()),
-        "folds": k,
+        "folds": len(windows),
+        "windows": windows,
         "oof_auc": roc_auc(y[valid], oof[valid]) if valid.any() else None,
-        "oof_brier": brier_score(y[valid], oof[valid]) if valid.any() else None,
+        "raw_auc": roc_auc(y[valid], raw[valid]) if valid.any() else None,
+        "oof_brier": brier(oof),
+        "raw_brier": brier(raw),
+        "baseline_brier": brier(baseline),
         "fold_auc_mean": float(np.mean(fold_aucs)) if fold_aucs else None,
         "fold_auc_std": float(np.std(fold_aucs)) if fold_aucs else None,
         "calibration": calibration_table(y[valid], oof[valid]) if valid.any() else [],

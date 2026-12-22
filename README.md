@@ -11,7 +11,7 @@ Post-first, four-axis X following triage and scoring engine.
 
 `followscore` is an offline Python CLI and library built for humans and AI agents (Grok Bot, Claude, ChatGPT). It ingests exported X and Readwise snapshots into a single local SQLite store, scores accounts primarily from what they actually post and how you engage with them, and outputs structured triage batches (**Protect**, **Likely keep**, **Ask**, **Likely cut**). It never calls external APIs or modifies who you follow.
 
-**Why post-first?** Account bios are noisy, stale, or minimal: they are often empty, jokey, or outdated, and a promising bio can belong to an account that mostly posts noise. Reading an account's recent posts instead dramatically improves scoring accuracy and prevents false cuts on low-bio, high-signal accounts. `followscore` therefore weights post evidence four times as heavily as bio evidence (`post_weight: 1.0` vs `bio_weight: 0.25`), and the workflow below pulls recent posts for uncertain accounts before they are judged.
+**Why post-first?** A sparse bio can hide useful posts, and a promising bio can be outdated. `followscore` weights post evidence four times as heavily as bio evidence (`post_weight: 1.0` vs `bio_weight: 0.25`). The workflow below checks recent posts before judging uncertain accounts.
 
 For an agent-ready operational playbook, see [`SKILL.md`](SKILL.md). For contributor/agent rules and policy invariants, see [`AGENTS.md`](AGENTS.md).
 
@@ -34,9 +34,8 @@ Every criterion that decides an account's bucket, in the order `score` applies t
 - The model does **not** use cached post counts, whether posts are cached at all, the number of pillars hit across all posts, or feed cost (whose repost/reply share depends on the capture source). Fetching recent posts with `needs-posts` / `--account-posts` therefore cannot raise `P(keep)` just because more posts are now cached.
 - Other model inputs: topic pillars and off-topic flags (posts weighted `post_weight: 1.0`, bio `bio_weight: 0.25`), archetype, affinity tier, Readwise saves, engagement and save recency, followers, dormancy (`dormant_after_days: 365`), and missing bio.
 - Feed cost (`high_volume_posts_per_day: 20`, `repost_heavy_ratio: 0.7`, dormancy, off-topic flags) is still reported for review.
-- After upgrading, run `uv run followscore train` once `doctor --json` shows `ready_to_train: true`. Older models without training counts and models with a different feature set use cold-start mode until retrained.
 
-Past `keep` / `cut` decisions are training labels and judge few-shot examples only; they never override a bucket.
+Past `keep` / `cut` decisions supply training labels and judge examples. They never override a bucket. You can start scoring without a model, [collect fresh labels](#collecting-decisions-without-showing-predictions), then [compare models](#comparing-models). If you already have a database, see [Upgrading an existing store](#upgrading-an-existing-store) before opening it.
 
 ## Install
 
@@ -57,7 +56,9 @@ uv run ruff check .
 uv run pytest -v
 ```
 
-The test suite includes small synthetic workloads. To measure import and scoring for 4,000 accounts and 20,000 posts, plus queue budget checks with 50,000 archived events, run `FOLLOWSCORE_BENCHMARK=1 uv run pytest -qs tests/test_scale.py`. Timings are informational. The tests check bucket counts and bound the database work per budget check.
+The test suite includes small synthetic workloads. Run `FOLLOWSCORE_BENCHMARK=1 uv run pytest -qs tests/test_scale.py` for 4,000 accounts, 20,000 posts, 50,000 archived events and completed queue rows, and a heavily skewed set of 1,952 decisions. The tests check bucket counts, database work and the cold-start fallback when labels lack a predictive signal. Timings are informational.
+
+To measure coverage without changing project dependencies, run `uv run --with coverage coverage run --branch --source=followscore -m pytest -q` followed by `uv run --with coverage coverage report`.
 
 To put the `followscore` command on your `PATH` in its own isolated tool environment:
 
@@ -83,7 +84,7 @@ export FOLLOWSCORE_DATA_DIR=~/followscore-data
 uv run followscore init
 ```
 
-`followscore init` creates `$FOLLOWSCORE_DATA_DIR/config/interests.yaml` and `$FOLLOWSCORE_DATA_DIR/config/policy.yaml`, which are **auto-discovered** automatically (you can still override with `FOLLOWSCORE_CONFIG_DIR` or `--config-dir`).
+`followscore init` creates `$FOLLOWSCORE_DATA_DIR/config/interests.yaml` and `$FOLLOWSCORE_DATA_DIR/config/policy.yaml`. The CLI discovers them automatically. Override the directory with `FOLLOWSCORE_CONFIG_DIR` or `--config-dir`.
 
 ```bash
 # 1. Ingest exports (either auto-detected from a folder or via explicit flags)
@@ -99,8 +100,7 @@ uv run followscore ingest \
 # 2. Preflight check
 uv run followscore doctor --json
 
-# 3. Train (once you have enough keep/cut labels) and score (works day-one in cold-start mode)
-uv run followscore train --json
+# 3. Score immediately. A new store starts in cold-start mode.
 uv run followscore score --json
 
 # 4. Post-first loop: find uncertain / Likely cut accounts that lack post evidence,
@@ -110,13 +110,11 @@ uv run followscore needs-posts --limit 30 --json
 uv run followscore ingest --account-posts "$FOLLOWSCORE_DATA_DIR/raw/account_posts.json"
 uv run followscore score --json
 
-# 5. Judge in-session (the judge sees recent posts), triage, log decisions, and report
+# 5. Export the prompt and save the judge's reply privately as judge_output.json.
 uv run followscore judge-export --bucket Ask --limit 30 --format prompt
 uv run followscore judge-import "$FOLLOWSCORE_DATA_DIR/judge_output.json" --json
 uv run followscore score --json
 uv run followscore next-batch --limit 20 --json
-uv run followscore decide --keep @example_builder --cut @example_noise --known @example_friend
-uv run followscore score --json  # refresh after changing known identities
 uv run followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 ```
 
@@ -129,16 +127,121 @@ uv run followscore report --out "$FOLLOWSCORE_DATA_DIR/reports"
 - **Changed evidence.** Each verdict applies to the specific account and up to five post excerpts the judge saw. If the excerpts change, `score` skips the old verdict and counts it in `stale_judge_labels`. Export those accounts again for a fresh judgment. The same checks apply to `score --judge-labels`.
 - **Mock runs.** Use `report` to inspect mock results. JSON, CSV and Markdown identify mock runs. `next-batch` and `judge-export` default to the latest real score and reject explicit mock runs.
 - **Review progress.** `next-batch` skips accounts already reviewed in this run. Use `--include-reviewed` to see them again. A new score starts a fresh review. After ingesting data, importing judge labels, or adding known identities, rescore before requesting the next batch.
-- **Training.** Only explicit keep and cut decisions, including `approved_cut`, supply labels. Imported `suggested` rows are skipped. The model can be fitted experimentally with two examples per class. Both its training counts and current label counts must meet `min_labels_per_class: 10` before activation. `doctor` distinguishes training readiness from active scoring mode.
+- **Decisions.** Log confirmed choices with `decide --keep` or `decide --cut` followed by the account ID. Use `decide --known` only for a known identity. To verify the exact post excerpts when recording decisions, use the [sample workflow](#collecting-decisions-without-showing-predictions).
 - **History.** Each score uses a unique run ID. Explicit `--run-id` values must be new. `report --run-id` restores the saved plan, mode and model metrics. Older runs without this metadata report it as unavailable.
 
-### Upgrading an existing store
+## Learning from your decisions
 
-Back up the private data directory before first use. Opening an older store automatically upgrades it to schema version 6 in one transaction. If an upgrade is interrupted, reopen the store to retry. Newer schemas are rejected. Existing reservations keep their expiry.
+### Collecting decisions without showing predictions
+
+Use `next-batch` for day-to-day triage. To collect fresh labels without steering the reviewer toward the model's answer, draw a random sample after a real `score` run.
+
+```bash
+uv run followscore review-sample --seed 7 --limit 20 --json
+```
+
+`population` counts unlabelled accounts outside **Protect** with numeric IDs and at least three unchanged post texts. The same seed gives the same sample while the eligible population stays unchanged. Each entry in `accounts` shows the evidence and hides the bucket and probability.
+
+Read `recent_posts` and record only explicit choices in `$FOLLOWSCORE_DATA_DIR/choices.json`. Use this array format, replacing both placeholders with the exact strings from each sampled account. Use `keep` or `cut` and omit undecided accounts.
+
+```json
+[
+  {
+    "user_id": "<numeric ID from the sample>",
+    "evidence_id": "<evidence ID from the same account>",
+    "decision": "keep"
+  }
+]
+```
+
+```bash
+uv run followscore decide --json-stdin --json < "$FOLLOWSCORE_DATA_DIR/choices.json"
+```
+
+If any supplied `evidence_id` no longer matches the account and its post excerpts, the whole batch is rejected. Rescore and review the changed evidence before resubmitting. A `cut` label never queues or authorizes an unfollow.
+
+The optional `timeline` summary uses only texts from `--account-posts`. At least three are needed for reply, repost, link and over-280-character shares. `sample_posts_per_day` also requires dates for every text spanning at least one day. These describe the supplied sample and stay out of the model.
+
+### Checking training evidence
+
+```bash
+uv run followscore audit --json
+uv run followscore audit --observed-only --json
+```
+
+`audit` and `evaluate` work on temporary copies. They leave the source database and model untouched. Compare the two audits to see how much training depends on historical reconstruction.
+
+| Audit output | How to read it |
+|---|---|
+| `labels.positives` / `labels.negatives` | Eligible keeps and cuts. Only `keep`, `cut` and `approved_cut` count. Suggestions, A2 affinity and following status cannot supply labels. |
+| `labels.observed` | `decide` and, by default, `queue done` freeze the profile, posts, engagement and save summaries at decision time in the private database. `queue done --no-decide` skips the label. |
+| `labels.reconstructed` | Imported decisions and rebuilt history use records dated on or before the decision. Date-only values mean midnight UTC. Undated evidence is excluded. The archive cannot establish what the reviewer saw. |
+| `labels.excluded` | Check `missing_evidence`, `missing_profile`, `insufficient_posts`, invalid or unresolved IDs and timestamps. `superseded` and `non_labels` are counted separately. |
+| `ready_to_train` | Both classes meet the configured minimum. Check `doctor --json` for the current scoring mode. |
+
+Training and judge examples use the latest confirmed, validly dated decision per numeric ID. Its frozen evidence must include a profile observed by then and at least three post texts. If the latest decision lacks evidence, the account drops out. Later posts cannot fill that gap or revive a superseded label.
+
+Judge verdicts can include optional `topic_fit`, `originality` and `signal_to_noise` ratings from 0 to 1. The `judge` section compares prior verdicts with later decisions only when the post excerpts match. Check `compared`, `changed_evidence` and `abstained` before interpreting `agreement` or `confidence_vs_agreement`. Ratings are summarized in `ratings_by_decision` and never enter the regression.
+
+### Comparing models
+
+With at least **two eligible keeps and two eligible cuts**, run `uv run followscore evaluate --json`. It compares all four variants on the same accounts and folds. It leaves model selection to you.
+
+| `train --variant` | Inputs and constraints |
+|---|---|
+| `full` (default) | All existing model features |
+| `content` | Excludes personal affinity, known identity, saves and engagements from the regression. Policy protections still apply. |
+| `nonnegative` | Fits the full model with nonnegative pillar coefficients |
+| `no_topics` | Excludes pillar and off-topic scores, post topic rate and bio topic hits |
+
+The regression balances the two classes. Calibration uses held-out predictions from inner folds at the observed keep rate. Each entry under `variants` reports performance on separate outer test folds.
+
+- **Probability accuracy** improves as Brier score falls. Compare `oof_brier` after calibration with `raw_brier` before calibration and `baseline_brier` from predicting each training fold's keep rate.
+- **Ranking** improves as AUC rises. Compare `oof_auc` with `raw_auc`. These metrics describe the labelled accounts. A saved model's historical results may cover a different population.
+- **Performance over time** appears under `chronological`. Each window tests later UTC days using only earlier days for training. Windows without both training classes are skipped. Check `chronological.tested` first. Zero means the history cannot support this comparison.
+
+### Training and verifying a model
+
+For example, to test and train `content` using only decisions captured at review time, run the following commands. Omit `--observed-only` from both to include eligible reconstructed labels. Keep the same `--l2` setting across evaluation and training if overriding the default.
+
+```bash
+uv run followscore evaluate --observed-only --json
+uv run followscore train --variant content --observed-only --json
+uv run followscore score --json
+uv run followscore needs-posts --json
+```
+
+**Model activation** requires compatible feature definitions and enough eligible labels in each class both at fit time and now. The default (`min_labels_per_class: 10`) requires ten keeps and ten cuts. Calibration must be a nonconstant sigmoid and stratified `oof_brier` must fall strictly below `baseline_brier`. Chronological results inform your choice without controlling activation.
+
+Check `activation_warning`, `model` and `metrics_path` after training. If a fit fails an activation check and `model.json` already exists, the previous model stays in place and the experiment goes to `model.candidate.json` and `train_metrics.candidate.json`. With no previous model, even a saved `model.json` can remain inactive. Always rescore after a successful fit. Check `cold_start`, `model_variant` and `calibration` in `score --json` to see what actually ran.
+
+## Upgrading an existing store
+
+Back up the private data directory before first use. Opening an older store normally upgrades it to schema version 7 in one transaction. If an upgrade is interrupted, reopen the store to retry. Newer schemas are rejected. Existing reservations keep their expiry.
+
+For old decisions without evidence, build a candidate in a **new private directory** outside the repository and the source data directory. These commands leave the source database untouched. Add `--raw-dir` to `rebuild` if you have additional clean, dated exports.
+
+```bash
+uv run followscore audit --json
+candidate="$HOME/followscore-candidate"
+uv run followscore rebuild --out "$candidate" --json
+uv run followscore --data-dir "$candidate" --config-dir "$candidate/config" audit --json
+```
+
+`rebuild` copies the database and resolved configuration, reconstructs historical decisions from dated records and checks database integrity. It preserves observed evidence and keeps ineligible rows for auditing. It leaves the original model behind. Compare the label counts in both audits. Once the candidate has enough eligible labels, evaluate and train in that directory.
+
+```bash
+uv run followscore --data-dir "$candidate" --config-dir "$candidate/config" evaluate --json
+uv run followscore --data-dir "$candidate" --config-dir "$candidate/config" train --variant full --json
+uv run followscore --data-dir "$candidate" --config-dir "$candidate/config" score --json
+uv run followscore --data-dir "$candidate" --config-dir "$candidate/config" needs-posts --json
+```
+
+**Keep one authoritative queue.** The copied queue reflects the backup instant. Reconcile later events and reservations before switching directories. Never execute from both copies.
 
 The upgrade binds handle-only events, decisions and saves to unique account IDs. It merges duplicate records of the same event while preserving distinct recipients. Ambiguous handles stay unresolved. Check original IDs when handles changed owners. Old databases kept only the merged lock state, so the exact history of lock changes may be unavailable.
 
-Run `followscore train` when you have enough confirmed labels, then run `followscore score` before reviewing. Older models and models trained with different feature definitions trigger cold-start scoring until retrained. Historical reports remain readable. Export and judge accounts again to replace earlier verdicts that lack an evidence ID.
+Older models and models trained with different feature definitions trigger cold-start scoring until retrained. Historical reports remain readable. Export and judge accounts again to replace earlier verdicts that lack an evidence ID.
 
 Re-ingest the original exports to recover dropped recipients, missing known identities and unresolved references. Import complete following snapshots, including all pages. Use an explicit JSON `[]` for a genuinely empty list. A failed CLI ingest rolls back all files in that invocation. Library callers should use `with Store(path) as store` or commit successful writes explicitly.
 
@@ -179,8 +282,8 @@ There are no explicit protection overrides. Legacy `never_touch` lists and rows 
 ### 4. Recency & Learned Model Defaults
 
 - **Recency decay:** `engagement_half_life_days: 180`, `decision_half_life_days: 365`, `dormant_after_days: 365`.
-- **Model:** Standardized, recency-weighted L2 logistic regression with stratified cross-validation (`l2: 1.0`, `folds: 5`, `seed: 7`).
-- **Cold-start mode:** Below `min_labels_per_class: 10` keep/cut labels (or before `model.json` is trained), `followscore score` runs cleanly using post/bio heuristics, affinity tiers, and agent judge labels.
+- **Model** uses standardized, class-balanced, recency-weighted L2 logistic regression with nested calibration (`l2: 1.0`, `folds: 5`, `seed: 7`). The default variant is `full`.
+- **Cold-start mode** uses post and bio heuristics, affinity tiers and judge verdicts when the model is missing, incompatible or fails the [activation checks](#training-and-verifying-a-model).
 
 ## Safe Unfollow Execution & Rate-Limit Queue
 
@@ -252,7 +355,7 @@ How to let Grok Bot run the end-to-end workflow safely:
 
 ## Privacy
 
-This repository contains **only** generic code, synthetic tests, and example configs. Never commit personal handles, user IDs, snapshots, CSVs, or SQLite databases. Git and CI exclude JSON and JSONL exports. Always keep private files outside the checkout.
+Keep personal handles, user IDs, snapshots, CSVs and SQLite databases outside the checkout. The database includes frozen post texts and decision history. Treat samples, judge files, trained models, metrics and rebuilt stores as private too. Use only synthetic fixtures in tests.
 
 ## License
 

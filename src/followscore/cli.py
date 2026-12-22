@@ -1,8 +1,8 @@
 """followscore command-line interface.
 
 Commands:
-  init, ingest, train, score, report, stats,
-  needs-posts, judge-export, judge-import, decide, next-batch, doctor,
+  init, ingest, audit, rebuild, evaluate, train, score, report, stats,
+  needs-posts, judge-export, judge-import, decide, next-batch, review-sample, doctor,
   queue (add, list, status, next, done, rate-limit, remove).
 
 All private data is read from and written to FOLLOWSCORE_DATA_DIR (or
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
 import shutil
 import sys
 from collections import Counter
@@ -39,12 +40,11 @@ from .features import (
     AccountFeatures,
     build_features,
     feature_signature,
-    latest_decisions,
     model_feature_names,
     model_vector,
     training_rows,
 )
-from .identity import handle_token, identifier
+from .identity import handle_token, identifier, valid_user_id
 from .ingest import (
     STATUS_MAP,
     ingest_account_posts,
@@ -71,8 +71,17 @@ from .judge import (
     run_judge,
     select_few_shots,
 )
-from .model import LogisticModel, cross_validate
-from .policy import ASK, LIKELY_CUT, MIN_REVIEW_POSTS, classify, following_count, plan_cuts
+from .learning import (
+    activation_warning,
+    audit,
+    judge_metrics,
+    previous_metrics,
+    rebuild,
+    summary_metrics,
+    validate_variant,
+)
+from .model import VARIANTS, LogisticModel
+from .policy import ASK, LIKELY_CUT, MIN_REVIEW_POSTS, PROTECT, classify, following_count, plan_cuts
 from .queue import (
     budget,
     execution_policy,
@@ -88,9 +97,8 @@ from .store import Store, utcnow
 
 def _open(args: argparse.Namespace) -> tuple[Path, Store, Config]:
     data = data_dir(args.data_dir)
-    data.mkdir(parents=True, exist_ok=True)
     cfg = load_config(args.config_dir, data_override=args.data_dir)
-    return data, Store(db_path(data)), cfg
+    return data, Store(db_path(data), read_copy=args.command in {"audit", "evaluate"}), cfg
 
 
 def _split_csv_args(values: list[str] | None) -> list[str]:
@@ -192,13 +200,31 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit(args: argparse.Namespace) -> int:
+    data, store, cfg = _open(args)
+    with store:
+        report = audit(store, cfg, observed_only=args.observed_only)
+    report["saved_model"] = previous_metrics(data)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    data = data_dir(args.data_dir)
+    cfg = load_config(args.config_dir, data_override=args.data_dir)
+    result = rebuild(data, cfg, Path(args.out), args.raw_dir)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     data, store, cfg = _open(args)
     with store:
-        rows, labels, weights, info = training_rows(store, cfg)
+        store.conn.execute("BEGIN")
+        rows, labels, weights, info = training_rows(store, cfg, observed_only=args.observed_only)
     if info["positives"] < 2 or info["negatives"] < 2:
         msg = {
-            "error": "need at least 2 positive and 2 negative labelled accounts to train",
+            "error": "need at least 2 eligible keeps and 2 eligible cuts with dated evidence",
             "cold_start": True,
             "labels": info,
         }
@@ -212,19 +238,50 @@ def cmd_train(args: argparse.Namespace) -> int:
     folds = int(cfg.policy_get("model", "folds"))
     seed = int(cfg.policy_get("model", "seed"))
     min_per_class = int(cfg.policy_get("model", "min_labels_per_class", default=10))
-    metrics = cross_validate(x, y, names, sample_weight=w, l2=l2, folds=folds, seed=seed)
-    model = LogisticModel(feature_names=names, l2=l2).fit(x, y, w)
+
+    def evaluate(variant):
+        return validate_variant(x, y, w, names, rows, cfg, variant, l2, folds, seed)
+
+    if args.command == "evaluate":
+        print(
+            json.dumps(
+                {
+                    "labels": info,
+                    "observed_only": args.observed_only,
+                    "judge": judge_metrics(rows, labels),
+                    "previous_model": previous_metrics(data),
+                    "variants": {v: summary_metrics(evaluate(v)) for v in VARIANTS},
+                },
+                indent=2,
+            )
+        )
+        return 0
+    metrics = evaluate(args.variant)
+    model = LogisticModel(
+        feature_names=names, l2=l2, variant=args.variant, observed_only=args.observed_only
+    ).fit_calibrated(x, y, w, folds=folds, seed=seed)
     model.feature_signature = feature_signature(cfg)
-    model.metrics = {k: v for k, v in metrics.items() if k not in {"oof", "calibration"}}
+    model.metrics = summary_metrics(metrics)
+    warning = activation_warning(model, min_per_class)
     model_path = data / "model.json"
-    model.save(model_path)
     metrics_path = data / "train_metrics.json"
-    cold_start_recommended = info["positives"] < min_per_class or info["negatives"] < min_per_class
+    if warning and model_path.exists():
+        model_path = data / "model.candidate.json"
+        metrics_path = data / "train_metrics.candidate.json"
+    model.save(model_path)
+    if not warning:
+        with Store(db_path(data)) as store:
+            store.invalidate_scores()
     summary = {
         "model": str(model_path),
+        "variant": model.variant,
+        "observed_only": model.observed_only,
+        "calibration": model.calibration,
         "labels": info,
         "metrics": metrics,
-        "cold_start_recommended": cold_start_recommended,
+        "cold_start_recommended": bool(warning),
+        "activation_warning": warning,
+        "metrics_path": str(metrics_path),
         "top_weights": [{"feature": n, "weight": round(v, 4)} for n, v in model.weights()[:10]],
     }
     metrics_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -245,11 +302,11 @@ def _active_model(data: Path, cfg: Config, store: Store) -> tuple[LogisticModel 
     if model.feature_signature != feature_signature(cfg):
         return None, "model.json feature definitions differ from current config"
     minimum = int(cfg.policy_get("model", "min_labels_per_class"))
-    if not model.training_counts or min(model.training_counts) < minimum:
-        return None, f"model lacks evidence of {minimum} training labels per class"
-    labels = Counter(d["decision"] for d in latest_decisions(store).values())
-    if min(labels["keep"], labels["cut"] + labels["approved_cut"]) < minimum:
-        return None, f"fewer than {minimum} current labels per class"
+    if warning := activation_warning(model, minimum):
+        return None, warning
+    info = training_rows(store, cfg, observed_only=model.observed_only)[3]
+    if min(info["positives"], info["negatives"]) < minimum:
+        return None, f"fewer than {minimum} eligible current labels per class"
     return model, None
 
 
@@ -328,10 +385,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             and label.get("evidence_id") == evidence_id(uid, feats[uid].recent_posts)
         }
         if args.judge == "mock":
-            all_feats = build_features(
-                store, cfg, account_ids=store.ever_followed_ids() | set(feats)
-            )
-            shots = select_few_shots({k: f for k, f in all_feats.items() if k not in feats})
+            shots = _judge_examples(store, cfg, set(feats))
             prompt = build_rubric_prompt(
                 feats.values(), [g.name for g in cfg.pillars], few_shots=shots
             )
@@ -383,6 +437,8 @@ def cmd_score(args: argparse.Namespace) -> int:
         "run_id": run_id,
         "cold_start": cold_start,
         "scored": len(verdicts),
+        "model_variant": model.variant if model else None,
+        "calibration": model.calibration["method"] if model else None,
         "mock": args.judge == "mock",
         "judge_labels_used": sum(1 for uid in feats if uid in judge_out),
         "stale_judge_labels": len((saved_labels.keys() & feats.keys()) - judge_out.keys()),
@@ -538,6 +594,64 @@ def cmd_needs_posts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _judge_examples(store: Store, cfg: Config, targets: set[str]) -> list[dict[str, Any]]:
+    rows = training_rows(store, cfg)[0]
+    return select_few_shots({f.user_id: f for f in rows if f.user_id not in targets})
+
+
+def cmd_review_sample(args: argparse.Namespace) -> int:
+    """Uniform sample of unlabelled accounts with no score or prediction shown."""
+    _, store, cfg = _open(args)
+    if args.limit < 1:
+        raise ValueError("Sample size must be positive")
+    with store:
+        store.conn.execute("BEGIN")
+        run_id = store.latest_run_id()
+        if not run_id:
+            raise ValueError("Run 'followscore score' first.")
+        _check_review_run(store, run_id)
+        feats = build_features(store, cfg)
+        candidates = []
+        for row in store.scores(run_id):
+            uid = row["user_id"]
+            f = feats.get(uid)
+            if (
+                f is None
+                or not valid_user_id(uid)
+                or f.decision
+                or row["bucket"] == PROTECT
+                or f.known_identity
+                or f.affinity == "A2"
+                or len(f.recent_posts) < MIN_REVIEW_POSTS
+                or f.recent_posts != row["features"].get("recent_posts")
+            ):
+                continue
+            candidates.append(
+                {
+                    "user_id": uid,
+                    "handle": f.username,
+                    "evidence_id": evidence_id(uid, f.recent_posts),
+                    "recent_posts": f.recent_posts,
+                    "bio": f.description,
+                    "timeline": f.timeline,
+                }
+            )
+    candidates.sort(key=lambda c: c["user_id"])
+    random.Random(args.seed).shuffle(candidates)
+    print(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "population": len(candidates),
+                "seed": args.seed,
+                "accounts": candidates[: args.limit],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def cmd_judge_export(args: argparse.Namespace) -> int:
     _, store, cfg = _open(args)
     wanted_buckets = set(_split_csv_args([args.bucket])) if args.bucket else {ASK}
@@ -549,7 +663,6 @@ def cmd_judge_export(args: argparse.Namespace) -> int:
             raise ValueError("No scored run found. Run 'followscore score' first.")
         _check_review_run(store, run_id)
         feats = build_features(store, cfg)
-        all_feats = build_features(store, cfg, account_ids=store.ever_followed_ids() | set(feats))
         selected_scores = [
             s
             for s in store.scores(run_id)
@@ -567,7 +680,7 @@ def cmd_judge_export(args: argparse.Namespace) -> int:
                 raise ValueError("Post evidence changed. Run 'followscore score' again.")
             accounts.append(account)
         targets = {a.user_id for a in accounts}
-        shots = select_few_shots({k: f for k, f in all_feats.items() if k not in targets})
+        shots = _judge_examples(store, cfg, targets)
         store.record_judge_export(
             run_id, {a.user_id: evidence_id(a.user_id, a.recent_posts) for a in accounts}
         )
@@ -633,11 +746,11 @@ def cmd_judge_import(args: argparse.Namespace) -> int:
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
-    now_iso = utcnow()
     wave = args.wave or datetime.now(UTC).strftime("%Y-%m-%d")
     note = args.note
 
     items: list[tuple[str, str, str | None]] = []
+    supplied_evidence = {}
     for h in _split_csv_args(args.keep):
         items.append((h, "keep", note))
     for h in _split_csv_args(args.cut):
@@ -661,6 +774,12 @@ def cmd_decide(args: argparse.Namespace) -> int:
                 if isinstance(entry, dict):
                     name = entry.get("handle") or entry.get("username")
                     h = entry.get("user_id") or (handle_token(name) if name else None)
+                    if "user_id" in entry and not valid_user_id(entry["user_id"]):
+                        raise ValueError("Expected a numeric user ID for decision")
+                    if "evidence_id" in entry:
+                        if not entry.get("user_id") or str(h) in supplied_evidence:
+                            raise ValueError("Use one numeric user ID per reviewed account")
+                        supplied_evidence[str(h)] = entry["evidence_id"]
                     dec = STATUS_MAP.get(str(entry.get("decision")).strip().lower())
                     if not dec:
                         raise ValueError("Unknown or missing decision")
@@ -668,8 +787,20 @@ def cmd_decide(args: argparse.Namespace) -> int:
                         items.append((str(h), str(dec), entry.get("note") or note))
 
     counts: Counter[str] = Counter()
-    _, store, _ = _open(args)
+    _, store, cfg = _open(args)
     with store:
+        store.conn.execute("BEGIN IMMEDIATE")
+        now_iso = utcnow()
+        if supplied_evidence:
+            current = build_features(store, cfg)
+            for uid, expected in supplied_evidence.items():
+                f = current.get(uid)
+                if (
+                    f is None
+                    or len(f.recent_posts) < MIN_REVIEW_POSTS
+                    or (evidence_id(uid, f.recent_posts) != expected)
+                ):
+                    raise ValueError("Stale decision evidence. Review the current posts again.")
         kept_items = []
         for item in items:
             if str(item[1]).strip().lower() in {"never_touch", "never-touch", "protected"}:
@@ -687,6 +818,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
                 decided_at=now_iso,
                 wave=wave,
                 note=item_note,
+                observed=True,
             )
             if changed:
                 counts[decision] += 1
@@ -1089,10 +1221,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"labels (< {min_per_class} per class). 'followscore score' works in heuristic+judge "
             "mode until you log more decisions."
         )
+    if label_info["missing_evidence"]:
+        warnings.append(
+            "Some decisions have no frozen evidence. Run 'followscore audit' and use "
+            "'followscore rebuild --out' to reconstruct dated history in a separate directory."
+        )
 
     model_exists = (data / "model.json").is_file()
     if ready_to_train and model_warning:
-        warnings.append(f"{model_warning}. Run 'followscore train'.")
+        warnings.append(f"{model_warning}. Review 'followscore evaluate' before retraining.")
 
     report = {
         "version": __version__,
@@ -1195,9 +1332,23 @@ def build_parser() -> argparse.ArgumentParser:
     ing.add_argument("--live-fetched-at")
     ing.add_argument("--json", action="store_true", help="structured JSON output")
 
-    tr = sub.add_parser("train", help="train the standardized logistic model")
-    tr.add_argument("--l2", type=float)
-    tr.add_argument("--json", action="store_true", help="structured JSON output")
+    audit_parser = sub.add_parser("audit", help="inspect training evidence on a read-only copy")
+    candidate = sub.add_parser("rebuild", help="reconstruct a private candidate in a new directory")
+    candidate.add_argument(
+        "--out", required=True, help="new private directory outside the repository"
+    )
+    candidate.add_argument("--raw-dir", help="optional archived exports to ingest in the copy")
+    tr = sub.add_parser("train", help="fit and save a calibrated logistic model")
+    tr.add_argument("--variant", choices=VARIANTS, default="full")
+    ev = sub.add_parser("evaluate", help="compare model variants without replacing the saved model")
+    for parser in (tr, ev):
+        parser.add_argument("--l2", type=float)
+    for parser in (tr, ev, audit_parser):
+        parser.add_argument(
+            "--observed-only", action="store_true", help="exclude reconstructed historical evidence"
+        )
+    for parser in (tr, ev, audit_parser, candidate):
+        parser.add_argument("--json", action="store_true", help="structured JSON output")
 
     sc = sub.add_parser("score", help="score current follows into buckets (supports cold-start)")
     sc.add_argument("--run-id")
@@ -1213,6 +1364,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     st = sub.add_parser("stats", help="show store and label statistics")
     st.add_argument("--json", action="store_true", help="structured JSON output")
+    sample = sub.add_parser("review-sample", help="sample eligible accounts without predictions")
+    sample.add_argument("--limit", type=int, default=20)
+    sample.add_argument("--seed", type=int, default=7)
+    sample.add_argument("--json", action="store_true", help="structured JSON output")
 
     np_cmd = sub.add_parser(
         "needs-posts", help="list uncertain/cut accounts with too few cached posts"
@@ -1311,10 +1466,14 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "init": cmd_init,
         "ingest": cmd_ingest,
+        "audit": cmd_audit,
+        "rebuild": cmd_rebuild,
+        "evaluate": cmd_train,
         "train": cmd_train,
         "score": cmd_score,
         "report": cmd_report,
         "stats": cmd_stats,
+        "review-sample": cmd_review_sample,
         "needs-posts": cmd_needs_posts,
         "judge-export": cmd_judge_export,
         "judge-import": cmd_judge_import,

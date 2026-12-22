@@ -176,9 +176,15 @@ def model_path(call, tmp_path):
     ids = [str(72000 + i) for i in range(20)]
     with Store(tmp_path / "followscore.db") as s:
         for i, uid in enumerate(ids):
-            s.upsert_account({"id": uid, "username": f"fixture_{i}"})
-            s.upsert_account_post(uid, uid, text="Linux" if i < 10 else "giveaways")
-            s.add_decision("keep" if i < 10 else "cut", user_id=uid)
+            s.upsert_account({"id": uid, "username": f"fixture_{i}"}, "2025-01-01")
+            for j in range(3):
+                s.upsert_account_post(
+                    uid + str(j),
+                    uid,
+                    text="Linux" if i < 10 else "giveaways",
+                    created_at="2025-02-01",
+                )
+            s.add_decision("keep" if i < 10 else "cut", user_id=uid, decided_at="2025-02-02")
         s.add_snapshot(ids, "2026-04-01")
     call("train")
     assert not call("score")["cold_start"]

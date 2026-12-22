@@ -52,7 +52,9 @@ Check `doctor --json` for stale snapshots, missing bios/posts, or `cold_start: t
 
 ## Step 3: Score (Cold-Start or Trained)
 
-- If `doctor` shows `ready_to_train: true`, run `uv run followscore train --json` first. Scoring uses cold start until a compatible model has enough examples per class.
+- Check `uv run followscore audit --json` for missing evidence. Use `rebuild --out` in a new private sibling directory to reconstruct historical examples without modifying the original. Never execute the queue from both stores.
+- When `doctor` shows `ready_to_train: true`, run `uv run followscore evaluate --json` and compare chronological and stratified Brier scores with their baselines. Train the chosen variant and check `activation_warning`. A constant calibration or a failure to beat the stratified baseline keeps the experiment out of scoring. Rescore after training.
+- Use `review-sample --json` for fresh user decisions with predictions hidden. Preserve `user_id` and `evidence_id` in `decide --json-stdin`. Only dated decisions with a numeric ID, profile and at least three texts qualify for training. Use `--observed-only` to exclude historical reconstructions.
 - Run the score command even when training is unavailable.
   ```bash
   uv run followscore score --json

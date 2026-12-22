@@ -12,6 +12,7 @@ Tables
 ``readwise_saves``  one row per (canonical source, author) save, deduplicated
 ``decisions``       keep / cut / known_identity history with waves (legacy
                     never_touch rows may exist but are ignored by policy)
+``decision_evidence`` dated training inputs for each confirmed label
 ``judge_labels``    optional structured LLM-judge output
 ``scores``          per-run feature vectors, probabilities and buckets
 ``meta``            key/value metadata (schema version, live counts, runs)
@@ -24,14 +25,16 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .evidence import LABELS, capture_decision, parse_event_time
 from .identity import valid_user_id
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Only ISO dates belong in the time index. Other inputs (including SQLite's
 # non-deterministic 'now') stay available for the legacy parser in queue.budget.
@@ -129,7 +132,8 @@ CREATE TABLE IF NOT EXISTS account_posts (
     is_quote INTEGER DEFAULT 0,
     metrics_json TEXT,
     source TEXT,
-    ingested_at TEXT
+    ingested_at TEXT,
+    on_timeline INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_account_posts_user ON account_posts(user_id);
 
@@ -159,6 +163,15 @@ CREATE TABLE IF NOT EXISTS decisions (
     wave TEXT,
     note TEXT,
     UNIQUE (user_id, username, decision, decided_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_user ON decisions(user_id, decided_at);
+CREATE TABLE IF NOT EXISTS decision_evidence (
+    decision_id INTEGER PRIMARY KEY REFERENCES decisions(decision_id)
+        ON UPDATE CASCADE ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK(origin IN ('observed', 'reconstructed')),
+    evidence_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS judge_exports (
@@ -270,32 +283,30 @@ def utcnow() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
-def parse_event_time(value: str) -> datetime | None:
-    """Require a complete ISO or legacy timestamp for rate-limit calculations."""
-    try:
-        try:
-            stamp = datetime.fromisoformat(value)
-        except ValueError:
-            stamp = datetime.strptime(value, "%a %b %d %H:%M:%S %z %Y")
-        return stamp.astimezone(UTC) if stamp.tzinfo else stamp.replace(tzinfo=UTC)
-    except (ValueError, TypeError, OverflowError):
-        return None
-
-
 def _blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
+
+
+def copy_source(source: Path, target: sqlite3.Connection) -> None:
+    source = source.resolve()
+    if not source.is_file():
+        raise ValueError("Source database does not exist")
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.backup(target)
 
 
 class Store:
     """Thin wrapper around a SQLite database."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, read_copy: bool = False):
         self.path = Path(path)
-        if str(path) != ":memory:":
+        if not read_copy and str(path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path))
+        self.conn = sqlite3.connect(":memory:" if read_copy else str(path))
         self.conn.row_factory = sqlite3.Row
         try:
+            if read_copy:
+                copy_source(self.path, self.conn)
             self.conn.execute("PRAGMA foreign_keys = ON")
             has_meta = self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'"
@@ -347,6 +358,15 @@ class Store:
                 "engagement_id INTEGER REFERENCES engagements(engagement_id) ON DELETE CASCADE,"
                 "username TEXT NOT NULL, PRIMARY KEY(username, engagement_id))"
             )
+            if "on_timeline" not in {
+                r["name"] for r in self.conn.execute("PRAGMA table_info(account_posts)")
+            }:
+                self.conn.execute(
+                    "ALTER TABLE account_posts ADD COLUMN on_timeline INTEGER NOT NULL DEFAULT 0"
+                )
+                self.conn.execute(
+                    "UPDATE account_posts SET on_timeline=1 WHERE source='account_posts'"
+                )
             if "inferred" not in {
                 r["name"] for r in self.conn.execute("PRAGMA table_info(posts_index)")
             }:
@@ -740,8 +760,8 @@ class Store:
         self.conn.execute(
             "INSERT INTO account_posts("
             "post_id, user_id, created_at, text, is_repost, is_reply, is_quote, "
-            "metrics_json, source, ingested_at"
-            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "metrics_json, source, ingested_at, on_timeline"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(post_id) DO UPDATE SET "
             "user_id = COALESCE(NULLIF(account_posts.user_id, ''), excluded.user_id), "
             "created_at = COALESCE(account_posts.created_at, excluded.created_at), "
@@ -751,6 +771,7 @@ class Store:
             "is_repost = MAX(account_posts.is_repost, excluded.is_repost), "
             "is_reply = MAX(account_posts.is_reply, excluded.is_reply), "
             "is_quote = MAX(account_posts.is_quote, excluded.is_quote), "
+            "on_timeline = MAX(account_posts.on_timeline, excluded.on_timeline), "
             "metrics_json = COALESCE(excluded.metrics_json, account_posts.metrics_json), "
             "source = COALESCE(account_posts.source, excluded.source)",
             (
@@ -764,6 +785,7 @@ class Store:
                 metrics_json,
                 source,
                 utcnow(),
+                int(source == "account_posts"),
             ),
         )
         return True
@@ -1019,14 +1041,14 @@ class Store:
         decided_at: str | None = None,
         wave: str | None = None,
         note: str | None = None,
+        observed: bool = False,
     ) -> bool:
         if user_id is None and username:
             user_id = self.historical_owner(username)
         username = username.lstrip("@").lower() if username else None
         # A tied correction must sort after the prior label even if the same
         # choice already occurred earlier at this timestamp.
-        family = ("keep", "cut", "approved_cut")
-        kinds = family if decision in family else (decision,)
+        kinds = LABELS if decision in LABELS else (decision,)
         previous = self.conn.execute(
             "SELECT decision FROM decisions WHERE user_id IS ? AND decided_at IS ? "
             "AND (? IS NOT NULL OR username IS ?) "
@@ -1035,11 +1057,11 @@ class Store:
         ).fetchone()
         if previous and previous["decision"] == decision:
             return False
-        self.conn.execute(
+        cursor = self.conn.execute(
             "INSERT INTO decisions(user_id, username, decision, decided_at, wave, note) "
             "VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(user_id,username,decision,decided_at) "
             "DO UPDATE SET decision_id=excluded.decision_id, "
-            "wave=excluded.wave, note=excluded.note",
+            "wave=excluded.wave, note=excluded.note RETURNING decision_id",
             (
                 str(user_id) if user_id is not None else None,
                 username,
@@ -1049,6 +1071,9 @@ class Store:
                 note,
             ),
         )
+        decision_id = cursor.fetchone()[0]
+        if decision in LABELS:
+            capture_decision(self.conn, decision_id, user_id, decided_at, observed=observed)
         return True
 
     def decisions(self) -> list[dict[str, Any]]:
@@ -1376,6 +1401,7 @@ class Store:
             "engagements",
             "readwise_saves",
             "decisions",
+            "decision_evidence",
             "judge_exports",
             "judge_labels",
             "scores",

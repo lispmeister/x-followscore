@@ -1,5 +1,6 @@
 """Synthetic scale checks. FOLLOWSCORE_BENCHMARK=1 selects the larger workload."""
 
+import json
 import os
 from collections import Counter
 from datetime import UTC, datetime, timedelta, timezone
@@ -7,6 +8,7 @@ from time import perf_counter
 
 from conftest import write_json
 
+from followscore.cli import main
 from followscore.config import load_config
 from followscore.features import build_features
 from followscore.ingest import ingest_account_posts, ingest_dms, ingest_following
@@ -103,3 +105,37 @@ def test_budget_ignores_archived_events(store):
     assert status["last_rate_limited"]["detail"] == "latest"
     assert status["backoff_until"] == (NOW + timedelta(minutes=175)).isoformat()
     assert steps < 5000, "queue budget scanned the archived event history"
+
+
+def test_skewed_training_and_baseline_fallback(tmp_path, capsys):
+    """No label signal. A low base rate alone must not trigger model cuts."""
+    n, keeps = (1952, 117) if LARGE else (200, 12)
+    start = perf_counter()
+    with Store(tmp_path / "followscore.db") as store:
+        ids = [str(890000 + i) for i in range(n)]
+        for i, uid in enumerate(ids):
+            store.upsert_account({"id": uid, "username": f"fixture_{i}"}, "2024-01-01")
+            for j in range(3):
+                store.upsert_account_post(
+                    uid + str(j), uid, created_at="2024-02-01", text=f"fixture note {j}"
+                )
+            day = datetime(2024, 3, 1, tzinfo=UTC) + timedelta(days=i % 40)
+            store.add_decision(
+                "keep" if (i * 101) % n < keeps else "cut", user_id=uid, decided_at=day.isoformat()
+            )
+        store.add_snapshot(ids, "2024-05-01")
+    prefix = ["--data-dir", str(tmp_path)]
+    assert main([*prefix, "evaluate"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["labels"]["positives"] == keeps
+    for metrics in report["variants"].values():
+        assert metrics["tested"] == n and 0 < metrics["chronological"]["tested"] < n
+        assert abs(metrics["baseline_brier"] - metrics["oof_brier"]) < 1e-9
+        assert metrics["oof_brier"] < metrics["raw_brier"]
+    assert main([*prefix, "train"]) == 0
+    assert "constant" in json.loads(capsys.readouterr().out)["activation_warning"]
+    assert main([*prefix, "score"]) == 0
+    assert json.loads(capsys.readouterr().out)["cold_start"]
+    print(
+        f"{n} decisions, {keeps} keeps. Evaluate, train and score in {perf_counter() - start:.3f}s"
+    )

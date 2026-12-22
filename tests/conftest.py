@@ -95,6 +95,23 @@ def write_json(path: Path, obj: Any) -> Path:
 
 
 @pytest.fixture
+def dated_posts(tmp_path: Path) -> Path:
+    return write_json(
+        tmp_path / "training_posts.json",
+        [
+            {
+                "id": f"8{uid}{i}",
+                "author_id": uid,
+                "text": f"Fixture text {i}",
+                "created_at": "2026-11-17",
+            }
+            for uid in ("101", "102", "103", "104", "111")
+            for i in range(3)
+        ],
+    )
+
+
+@pytest.fixture
 def store() -> Store:
     s = Store(":memory:")
     yield s

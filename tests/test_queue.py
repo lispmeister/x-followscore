@@ -124,9 +124,7 @@ def test_queue_add_unknown_handle_and_from_file(
         assert s.queue_counts()["done"] == 1
 
 
-def test_queue_status_reports_budget(
-    data_dir: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_queue_status_reports_budget(data_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, "queue", "add", "alice_systems", "bob_physics")
     code, st = run(capsys, "queue", "status")
     assert code == 0
@@ -188,9 +186,7 @@ def test_queue_next_cli_limits_and_delays(
     assert rest["accounts"][0]["user_id"] not in {a["user_id"] for a in out["accounts"]}
 
 
-def test_queue_done_logs_cut_decision(
-    data_dir: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_queue_done_logs_cut_decision(data_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, "queue", "add", "alice_systems", "bob_physics")
     code, out = run(capsys, "queue", "done", "@alice_systems")
     assert code == 0 and out["count"] == 1 and out["decisions_logged"] == 1
@@ -198,6 +194,8 @@ def test_queue_done_logs_cut_decision(
     assert code == 0 and out["decisions_logged"] == 0
     with store_of(data_dir) as s:
         decisions = s.decisions()
+        evidence = s.conn.execute("SELECT user_id,origin FROM decision_evidence").fetchall()
+        assert [tuple(row) for row in evidence] == [("101", "observed")]
         events = s.queue_events("unfollowed")
         counts = s.queue_counts()
     assert [(d["user_id"], d["decision"]) for d in decisions] == [("101", "cut")]

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Schema 7 freezes decision evidence and distinguishes recorded choices from reconstructed history.
+- `audit` and `evaluate` inspect read-only copies. `rebuild` creates a private candidate from
+  the original database and optional archived exports. `review-sample` hides model predictions.
+- Four model variants, nested probability calibration, chronological evaluation and
+  fold-local Brier baselines. Uninformative fits stay out of scoring.
+- Descriptive timeline statistics and evidence-matched judge diagnostics.
+
 ### Fixed
 
 - Replaying handle-only engagements after resolving an ID no longer creates duplicate
@@ -14,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Queue completion rejects stale reservation IDs. Pass the ID from `queue next` to
   `queue done --reservation-id` when a reservation is reissued. Budget checks use
   an index to skip archived events.
-- Schema version 6 upgrades run in a single transaction, repair duplicate engagements
+- Schema version 7 upgrades run in a single transaction, repair duplicate engagements
   and preserve active reservations. This release refuses to modify newer schemas.
 - Reserved completions require numeric account IDs. Queue status uses a consistent
   snapshot and maintained counts. Invalid policies and dates cannot hide active limits.

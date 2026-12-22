@@ -750,6 +750,7 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
         out.setdefault("snapshots", []).append(ingest_following(store, p))
 
     own_posts: list[Path] = []
+    decision_files: list[Path] = []
     for p in other_files:
         low = p.name.lower()
         ext = p.suffix.lower()
@@ -788,7 +789,7 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
                 )
         elif ext == ".csv":
             if "decision" in low or "suggested_log" in low:
-                out.setdefault("decisions", []).append(ingest_decisions(store, p))
+                decision_files.append(p)
             elif "never_touch" in low:
                 out.setdefault("never_touch_ignored", []).append(
                     {"path": p.name, "note": "deprecated: never_touch lists are ignored"}
@@ -808,6 +809,8 @@ def ingest_raw_dir(store: Store, directory: str | Path) -> dict[str, Any]:
                 )
     for path in own_posts:
         out.setdefault("posts", []).append(ingest_posts(store, path))
+    for path in decision_files:
+        out.setdefault("decisions", []).append(ingest_decisions(store, path))
     return out
 
 

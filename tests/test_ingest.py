@@ -5,6 +5,7 @@ from conftest import CURRENT_IDS
 from followscore.ingest import (
     canonical_source_key,
     deduplicated_save_counts,
+    ingest_account_posts,
     ingest_activity,
     ingest_decisions,
     ingest_following,
@@ -118,12 +119,13 @@ def test_snapshots_and_negative_bios_preserved(store: Store, raw_dir: Path) -> N
     assert "103" in store.ever_followed_ids()
 
 
-def test_negative_training_rows_have_bios(store: Store, raw_dir: Path) -> None:
+def test_negative_training_rows_have_bios(store: Store, raw_dir: Path, dated_posts) -> None:
     from followscore.config import load_config
     from followscore.features import training_rows
 
     ingest_following(store, raw_dir / "following_old.jsonl", taken_at="2026-11-15T00:00:00Z")
     ingest_following(store, raw_dir / "following_current.jsonl", taken_at="2026-12-10T00:00:00Z")
+    ingest_account_posts(store, dated_posts)
     ingest_decisions(store, raw_dir / "decisions.csv")
     rows, labels, weights, info = training_rows(store, load_config())
     assert info["positives"] == 2 and info["negatives"] == 3
